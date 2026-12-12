@@ -47,6 +47,7 @@ defmodule FreechatWeb.ChatLive do
      |> assign(:search_results, [])
      |> assign(:modal, nil)
      |> assign(:modal_error, nil)
+     |> assign(:mobile_drawer, nil)
      |> assign(:message_form, to_form(%{"body" => ""}, as: "message"))
      |> assign(:edit_form, to_form(%{"body" => ""}, as: "edit"))
      |> assign(:search_form, to_form(%{"query" => ""}, as: "search"))
@@ -83,14 +84,26 @@ defmodule FreechatWeb.ChatLive do
   @impl true
   def render(assigns) do
     ~H"""
-    <div class="h-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden">
+    <div
+      id="chat-workspace"
+      phx-hook="GlobalShortcuts"
+      class="h-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden"
+    >
       <Layouts.flash_group flash={@flash} />
 
-      <div class="flex-1 flex min-h-0">
+      <div class="flex-1 flex min-h-0 relative">
+        <div
+          :if={@mobile_drawer}
+          id="mobile-drawer-backdrop"
+          phx-click="close_overlays"
+          class="fixed inset-0 z-30 bg-black/60 backdrop-blur-xs lg:hidden"
+        />
+
         <.sidebar_nav
           rooms={@rooms}
           active_room_id={@active_room_id}
           current_user={@current_user}
+          mobile_open={@mobile_drawer == :nav}
         />
 
         <section class="flex-1 flex flex-col min-w-0 bg-zinc-950">
@@ -99,7 +112,7 @@ defmodule FreechatWeb.ChatLive do
           <div
             id="messages-scroll-container"
             phx-hook="ChatScroll"
-            class="flex-1 overflow-y-auto px-6 py-4 space-y-4 chat-scroll"
+            class="flex-1 overflow-y-auto px-4 sm:px-6 py-4 space-y-4 chat-scroll"
           >
             <div :if={@has_more_messages} class="flex justify-center pb-2">
               <.button
@@ -165,9 +178,11 @@ defmodule FreechatWeb.ChatLive do
                       </button>
                     </div>
                   </div>
-                  <p class="mt-0.5 text-sm text-zinc-200 whitespace-pre-wrap break-words">
-                    {message.body}
-                  </p>
+                  <div class="mt-0.5 text-sm text-zinc-200 whitespace-pre-wrap break-words">
+                    {FreechatWeb.MessageFormatter.format(message.body,
+                      current_username: @current_user.username
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
@@ -243,7 +258,11 @@ defmodule FreechatWeb.ChatLive do
           </footer>
         </section>
 
-        <.presence_sidebar online_users={@online_users} current_user={@current_user} />
+        <.presence_sidebar
+          online_users={@online_users}
+          current_user={@current_user}
+          mobile_open={@mobile_drawer == :users}
+        />
       </div>
 
       <.chat_modal
@@ -267,6 +286,7 @@ defmodule FreechatWeb.ChatLive do
   attr :rooms, :list, required: true
   attr :active_room_id, :string, default: nil
   attr :current_user, :map, required: true
+  attr :mobile_open, :boolean, default: false
 
   defp sidebar_nav(assigns) do
     channels = Enum.filter(assigns.rooms, &(&1.kind in [:public, :private]))
@@ -278,18 +298,36 @@ defmodule FreechatWeb.ChatLive do
       |> assign(:dms, dms)
 
     ~H"""
-    <aside class="w-64 shrink-0 border-r border-zinc-800 bg-zinc-900/70 flex flex-col min-h-0">
-      <div class="px-4 py-3.5 border-b border-zinc-800 flex items-center justify-between">
+    <aside class={[
+      "border-r border-zinc-800 flex-col min-h-0",
+      if(@mobile_open,
+        do:
+          "fixed inset-y-0 left-0 z-40 flex w-72 max-w-[85vw] bg-zinc-900 shadow-2xl md:static md:z-auto md:w-64 md:max-w-none md:bg-zinc-900/70 md:shadow-none",
+        else: "hidden md:flex w-64 shrink-0 bg-zinc-900/70"
+      )
+    ]}>
+      <div class="px-4 py-3.5 border-b border-zinc-800 flex items-center justify-between gap-2">
         <div class="flex items-center gap-2">
           <span class="size-2.5 rounded-full bg-emerald-400"></span>
           <span class="font-bold tracking-tight text-white">Freechat</span>
         </div>
-        <span
-          class="rounded-md bg-zinc-800 px-2 py-0.5 font-mono text-[10px] text-zinc-400 truncate max-w-[110px]"
-          title={Atom.to_string(node())}
-        >
-          {Freechat.DB.mode()}
-        </span>
+        <div class="flex items-center gap-1.5">
+          <span
+            class="rounded-md bg-zinc-800 px-2 py-0.5 font-mono text-[10px] text-zinc-400 truncate max-w-[110px]"
+            title={Atom.to_string(node())}
+          >
+            {Freechat.DB.mode()}
+          </span>
+          <button
+            type="button"
+            id="close-nav-drawer-btn"
+            phx-click="close_overlays"
+            title="Close navigation drawer"
+            class="md:hidden rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white cursor-pointer"
+          >
+            <.icon name="hero-x-mark-mini" class="size-4" />
+          </button>
+        </div>
       </div>
 
       <div class="flex-1 overflow-y-auto px-3 py-4 space-y-6 chat-scroll">
@@ -450,8 +488,18 @@ defmodule FreechatWeb.ChatLive do
 
   defp room_header(assigns) do
     ~H"""
-    <header class="h-14 shrink-0 border-b border-zinc-800 px-4 sm:px-6 flex items-center justify-between gap-3 bg-zinc-900/30">
-      <div class="flex items-center gap-3 min-w-0">
+    <header class="h-14 shrink-0 border-b border-zinc-800 px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-3 bg-zinc-900/30">
+      <div class="flex items-center gap-2 sm:gap-3 min-w-0">
+        <button
+          type="button"
+          id="mobile-nav-btn"
+          phx-click="toggle_drawer"
+          phx-value-drawer="nav"
+          title="Open channels and DMs"
+          class="md:hidden rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-white cursor-pointer shrink-0"
+        >
+          <.icon name="hero-bars-3-mini" class="size-5" />
+        </button>
         <h1 class="font-bold text-white truncate">
           {(@active_entry && @active_entry.label) || "Freechat"}
         </h1>
@@ -475,7 +523,7 @@ defmodule FreechatWeb.ChatLive do
           id="open-search-btn"
           phx-click="open_modal"
           phx-value-modal="search"
-          title="Search messages"
+          title="Search messages (Cmd/Ctrl+K)"
           class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white cursor-pointer"
         >
           <.icon name="hero-magnifying-glass-mini" class="size-3.5" />
@@ -525,6 +573,17 @@ defmodule FreechatWeb.ChatLive do
         >
           <span>Leave</span>
         </button>
+
+        <button
+          type="button"
+          id="mobile-users-btn"
+          phx-click="toggle_drawer"
+          phx-value-drawer="users"
+          title="Open online users"
+          class="lg:hidden inline-flex items-center gap-1 rounded-lg border border-zinc-700/80 bg-zinc-900 px-2 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white cursor-pointer"
+        >
+          <.icon name="hero-user-group-mini" class="size-3.5" />
+        </button>
       </div>
     </header>
     """
@@ -532,17 +591,36 @@ defmodule FreechatWeb.ChatLive do
 
   attr :online_users, :list, required: true
   attr :current_user, :map, required: true
+  attr :mobile_open, :boolean, default: false
 
   defp presence_sidebar(assigns) do
     ~H"""
-    <aside class="w-56 shrink-0 border-l border-zinc-800 bg-zinc-900/50 hidden lg:flex flex-col min-h-0">
-      <div class="h-14 px-4 border-b border-zinc-800 flex items-center justify-between">
+    <aside class={[
+      "border-l border-zinc-800 flex-col min-h-0",
+      if(@mobile_open,
+        do:
+          "fixed inset-y-0 right-0 z-40 flex w-64 max-w-[85vw] bg-zinc-900 shadow-2xl lg:static lg:z-auto lg:w-56 lg:max-w-none lg:bg-zinc-900/50 lg:shadow-none",
+        else: "hidden lg:flex w-56 shrink-0 bg-zinc-900/50"
+      )
+    ]}>
+      <div class="h-14 px-4 border-b border-zinc-800 flex items-center justify-between gap-2">
         <span class="text-xs font-semibold uppercase tracking-wider text-zinc-400">
           Online
         </span>
-        <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs font-semibold text-emerald-300">
-          {length(@online_users)}
-        </span>
+        <div class="flex items-center gap-1.5">
+          <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs font-semibold text-emerald-300">
+            {length(@online_users)}
+          </span>
+          <button
+            type="button"
+            id="close-users-drawer-btn"
+            phx-click="close_overlays"
+            title="Close online users drawer"
+            class="lg:hidden rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white cursor-pointer"
+          >
+            <.icon name="hero-x-mark-mini" class="size-4" />
+          </button>
+        </div>
       </div>
 
       <ul class="flex-1 overflow-y-auto p-3 space-y-1.5 chat-scroll">
@@ -960,6 +1038,7 @@ defmodule FreechatWeb.ChatLive do
      socket
      |> assign(:modal, modal_atom)
      |> assign(:modal_error, nil)
+     |> assign(:mobile_drawer, nil)
      |> assign(:room_members, members)
      |> assign(:discoverable_rooms, Chat.list_discoverable_public_rooms(scope))
      |> assign(:topic_form, to_form(%{"topic" => topic_val}, as: "topic"))}
@@ -967,6 +1046,28 @@ defmodule FreechatWeb.ChatLive do
 
   def handle_event("close_modal", _params, socket) do
     {:noreply, assign(socket, modal: nil, modal_error: nil)}
+  end
+
+  def handle_event("toggle_drawer", %{"drawer" => drawer}, socket) do
+    target =
+      case drawer do
+        "nav" -> :nav
+        "users" -> :users
+        _ -> nil
+      end
+
+    next = if socket.assigns.mobile_drawer == target, do: nil, else: target
+    {:noreply, assign(socket, :mobile_drawer, next)}
+  end
+
+  def handle_event("close_overlays", _params, socket) do
+    {:noreply,
+     assign(socket,
+       modal: nil,
+       modal_error: nil,
+       mobile_drawer: nil,
+       editing_message: nil
+     )}
   end
 
   def handle_event("search_messages", %{"search" => %{"query" => query}}, socket) do
@@ -1242,6 +1343,7 @@ defmodule FreechatWeb.ChatLive do
     |> assign(:has_more_messages, has_more?)
     |> assign(:oldest_message_id, List.first(messages) && List.first(messages).id)
     |> assign(:editing_message, nil)
+    |> assign(:mobile_drawer, nil)
     |> assign(:typing_users, %{})
     |> assign(:page_title, (active_entry && active_entry.label) || "Chat")
     |> stream(:messages, messages, reset: true)
@@ -1256,6 +1358,7 @@ defmodule FreechatWeb.ChatLive do
          socket
          |> assign(:modal, nil)
          |> assign(:modal_error, nil)
+         |> assign(:mobile_drawer, nil)
          |> assign(:dm_form, to_form(%{"username" => ""}, as: "dm"))
          |> push_patch(to: ~p"/rooms/#{room.id}")}
 
