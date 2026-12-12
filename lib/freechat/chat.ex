@@ -77,7 +77,7 @@ defmodule Freechat.Chat do
 
   @doc """
   Lists all joined channels and 1:1 DMs annotated with peer user, latest activity,
-  and unread status for the scoped user.
+  unread status, and unread `@mention` count for the scoped user.
   """
   @spec list_sidebar_rooms(Scope.t()) :: [map()]
   def list_sidebar_rooms(%Scope{user: %User{id: user_id}}) do
@@ -157,6 +157,32 @@ defmodule Freechat.Chat do
   end
 
   @doc """
+  Lists members and roles of an authorized room.
+  """
+  @spec list_room_members(Scope.t(), binary()) ::
+          {:ok, [map()]} | {:error, :not_found | :unauthorized}
+  def list_room_members(%Scope{user: %User{id: user_id}}, room_id) do
+    DB.read(Queries, :list_room_members, [user_id, room_id])
+  end
+
+  @doc """
+  Removes the scoped user from a channel (promoting another owner if needed).
+  """
+  @spec leave_room(Scope.t(), binary()) ::
+          :ok
+          | {:error, :not_found | :unauthorized | :cannot_leave_general | :cannot_leave_dm}
+  def leave_room(%Scope{user: %User{id: user_id}}, room_id) do
+    case DB.write(Queries, :leave_room, [user_id, room_id]) do
+      :ok ->
+        broadcast(user_rooms_topic(user_id), {:room_removed, room_id})
+        :ok
+
+      error ->
+        error
+    end
+  end
+
+  @doc """
   Idempotently finds or creates a 1:1 DM room between the scoped user and `target_username`.
   """
   @spec get_or_create_dm(Scope.t(), String.t()) ::
@@ -192,11 +218,30 @@ defmodule Freechat.Chat do
 
   @doc """
   Lists recent messages for an authorized room member in chronological order.
+  Supports `:limit` and `:before_id` cursor options.
   """
   @spec list_messages(Scope.t(), binary(), keyword()) ::
           {:ok, [Message.t()]} | {:error, :not_found | :unauthorized}
-  def list_messages(%Scope{user: %User{id: user_id}}, room_id, opts \\ [limit: 100]) do
+  def list_messages(%Scope{user: %User{id: user_id}}, room_id, opts \\ [limit: 50]) do
     DB.read(Queries, :list_messages, [user_id, room_id, opts])
+  end
+
+  @doc """
+  Lists a page of messages in chronological order along with `:has_more?` cursor flag.
+  """
+  @spec list_messages_page(Scope.t(), binary(), keyword()) ::
+          {:ok, %{messages: [Message.t()], has_more?: boolean()}}
+          | {:error, :not_found | :unauthorized}
+  def list_messages_page(%Scope{user: %User{id: user_id}}, room_id, opts \\ [limit: 50]) do
+    DB.read(Queries, :list_messages_page, [user_id, room_id, opts])
+  end
+
+  @doc """
+  Full-text searches messages across rooms the scoped user belongs to via SQLite FTS5.
+  """
+  @spec search_messages(Scope.t(), String.t(), keyword()) :: [map()]
+  def search_messages(%Scope{user: %User{id: user_id}}, raw_query, opts \\ []) do
+    DB.read(Queries, :search_messages, [user_id, raw_query, opts])
   end
 
   @doc """
@@ -222,6 +267,54 @@ defmodule Freechat.Chat do
       error ->
         error
     end
+  end
+
+  @doc """
+  Edits a message authored by the scoped user and broadcasts `{:message_updated, message}`.
+  """
+  @spec edit_message(Scope.t(), binary(), String.t()) ::
+          {:ok, Message.t()}
+          | {:error, :not_found | :unauthorized | :forbidden | Ecto.Changeset.t()}
+  def edit_message(%Scope{user: %User{id: user_id}}, message_id, new_body)
+      when is_binary(new_body) do
+    case DB.write(Queries, :edit_message, [user_id, message_id, new_body]) do
+      {:ok, %Message{} = message} ->
+        broadcast(room_topic(message.room_id), {:message_updated, message})
+        {:ok, message}
+
+      error ->
+        error
+    end
+  end
+
+  @doc """
+  Deletes a message (allowed for the message author or room `:owner`) and broadcasts
+  `{:message_deleted, %{id: id, room_id: room_id}}`.
+  """
+  @spec delete_message(Scope.t(), binary()) ::
+          {:ok, %{id: binary(), room_id: binary()}}
+          | {:error, :not_found | :unauthorized | :forbidden}
+  def delete_message(%Scope{user: %User{id: user_id}}, message_id) do
+    case DB.write(Queries, :delete_message, [user_id, message_id]) do
+      {:ok, %{room_id: room_id} = deleted} ->
+        broadcast(room_topic(room_id), {:message_deleted, deleted})
+        {:ok, deleted}
+
+      error ->
+        error
+    end
+  end
+
+  @doc """
+  Broadcasts an ephemeral typing notification on the room's PubSub topic.
+  """
+  @spec broadcast_typing(Scope.t(), binary()) :: :ok
+  def broadcast_typing(%Scope{user: %User{id: user_id, username: username}}, room_id)
+      when is_binary(room_id) do
+    broadcast(
+      room_topic(room_id),
+      {:user_typing, %{room_id: room_id, user_id: user_id, username: username}}
+    )
   end
 
   @doc """

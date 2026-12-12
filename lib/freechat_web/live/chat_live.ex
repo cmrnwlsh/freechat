@@ -1,13 +1,18 @@
 defmodule FreechatWeb.ChatLive do
   @moduledoc """
   3-column real-time Phoenix LiveView chat workspace sharing channels, DMs,
-  unread state, and `Phoenix.Presence` (`web` / `ssh`) with the SSH TUI.
+  unread state, FTS5 search, edits/deletes, typing indicators, and
+  `Phoenix.Presence` (`web` / `ssh`) with the SSH TUI.
   """
 
   use FreechatWeb, :live_view
 
   alias Freechat.Chat
   alias FreechatWeb.Presence
+
+  @page_limit 50
+  @typing_throttle_ms 2_000
+  @typing_ttl_ms 4_000
 
   @impl true
   def mount(_params, _session, socket) do
@@ -33,9 +38,18 @@ defmodule FreechatWeb.ChatLive do
      |> assign(:active_room_id, nil)
      |> assign(:active_room, nil)
      |> assign(:active_entry, nil)
+     |> assign(:has_more_messages, false)
+     |> assign(:oldest_message_id, nil)
+     |> assign(:editing_message, nil)
+     |> assign(:typing_users, %{})
+     |> assign(:last_typing_sent_at, nil)
+     |> assign(:room_members, [])
+     |> assign(:search_results, [])
      |> assign(:modal, nil)
      |> assign(:modal_error, nil)
      |> assign(:message_form, to_form(%{"body" => ""}, as: "message"))
+     |> assign(:edit_form, to_form(%{"body" => ""}, as: "edit"))
+     |> assign(:search_form, to_form(%{"query" => ""}, as: "search"))
      |> assign(
        :channel_form,
        to_form(%{"name" => "", "topic" => "", "kind" => "public"}, as: "channel")
@@ -83,45 +97,131 @@ defmodule FreechatWeb.ChatLive do
           <.room_header active_room={@active_room} active_entry={@active_entry} />
 
           <div
-            id="messages-timeline"
-            phx-update="stream"
+            id="messages-scroll-container"
             phx-hook="ChatScroll"
             class="flex-1 overflow-y-auto px-6 py-4 space-y-4 chat-scroll"
           >
-            <div
-              :for={{dom_id, message} <- @streams.messages}
-              id={dom_id}
-              class="flex items-start gap-3.5 group"
-            >
-              <div class="size-9 rounded-xl bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-sm font-bold text-indigo-300 shrink-0">
-                {avatar_initial(message.user)}
-              </div>
+            <div :if={@has_more_messages} class="flex justify-center pb-2">
+              <.button
+                type="button"
+                id="load-older-btn"
+                variant="secondary"
+                phx-click="load_older_messages"
+              >
+                Load older messages
+              </.button>
+            </div>
 
-              <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="font-semibold text-sm text-white">
-                    {sender_name(message.user)}
-                  </span>
-                  <span class="text-xs text-zinc-500">
-                    @{sender_username(message.user)}
-                  </span>
-                  <.origin_badge origin={message.origin} />
-                  <time class="text-[11px] text-zinc-500 font-mono">
-                    {Calendar.strftime(message.inserted_at, "%H:%M")}
-                  </time>
+            <div id="messages-timeline" phx-update="stream" class="space-y-4">
+              <div
+                :for={{dom_id, message} <- @streams.messages}
+                id={dom_id}
+                class="flex items-start gap-3.5 group rounded-xl px-2 py-1 -mx-2 hover:bg-zinc-900/50 transition-colors"
+              >
+                <div class="size-9 rounded-xl bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-sm font-bold text-indigo-300 shrink-0">
+                  {avatar_initial(message.user)}
                 </div>
-                <p class="mt-0.5 text-sm text-zinc-200 whitespace-pre-wrap break-words">
-                  {message.body}
-                </p>
+
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="font-semibold text-sm text-white">
+                        {sender_name(message.user)}
+                      </span>
+                      <span class="text-xs text-zinc-500">
+                        @{sender_username(message.user)}
+                      </span>
+                      <.origin_badge origin={message.origin} />
+                      <time class="text-[11px] text-zinc-500 font-mono">
+                        {Calendar.strftime(message.inserted_at, "%H:%M")}
+                      </time>
+                      <span :if={message.edited_at} class="text-[11px] text-zinc-500 italic">
+                        (edited)
+                      </span>
+                    </div>
+
+                    <div class="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                      <button
+                        :if={message.user_id == @current_user.id}
+                        type="button"
+                        id={"edit-msg-#{message.id}"}
+                        phx-click="start_edit_message"
+                        phx-value-id={message.id}
+                        title="Edit message"
+                        class="rounded px-1.5 py-0.5 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        :if={can_delete_message?(message, @current_user, @active_entry)}
+                        type="button"
+                        id={"delete-msg-#{message.id}"}
+                        phx-click="delete_message"
+                        phx-value-id={message.id}
+                        title="Delete message"
+                        class="rounded px-1.5 py-0.5 text-[11px] text-rose-400 hover:bg-rose-950/70 hover:text-rose-200 cursor-pointer"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                  <p class="mt-0.5 text-sm text-zinc-200 whitespace-pre-wrap break-words">
+                    {message.body}
+                  </p>
+                </div>
               </div>
             </div>
           </div>
 
-          <footer :if={@active_room} class="border-t border-zinc-800/90 bg-zinc-900/40 px-6 py-4">
+          <footer
+            :if={@active_room}
+            class="border-t border-zinc-800/90 bg-zinc-900/40 px-6 py-3 space-y-2"
+          >
+            <div
+              :if={map_size(@typing_users) > 0}
+              id="typing-indicator"
+              class="text-xs text-emerald-400 font-mono"
+            >
+              {format_typing_users(@typing_users)}
+            </div>
+
+            <div
+              :if={@editing_message}
+              class="rounded-xl border border-indigo-500/30 bg-indigo-950/25 p-3 space-y-2"
+            >
+              <div class="flex items-center justify-between text-xs text-indigo-300">
+                <span>Editing message</span>
+                <button
+                  type="button"
+                  phx-click="cancel_edit_message"
+                  class="text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+              <.form
+                for={@edit_form}
+                id="edit-message-form"
+                phx-submit="save_edit_message"
+                class="flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  name={@edit_form[:body].name}
+                  id={@edit_form[:body].id}
+                  value={@edit_form[:body].value}
+                  autocomplete="off"
+                  class="flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                />
+                <.button type="submit">Save</.button>
+              </.form>
+            </div>
+
             <.form
               for={@message_form}
               id="message-form"
               phx-submit="send_message"
+              phx-change="typing"
               class="flex items-center gap-3"
             >
               <input
@@ -132,6 +232,7 @@ defmodule FreechatWeb.ChatLive do
                 placeholder={"Message #{@active_entry && @active_entry.label}"}
                 autocomplete="off"
                 autofocus
+                phx-debounce="250"
                 class="flex-1 rounded-xl border border-zinc-700/80 bg-zinc-900 px-4 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
               />
               <.button type="submit" phx-disable-with="Sending...">
@@ -153,6 +254,9 @@ defmodule FreechatWeb.ChatLive do
         dm_form={@dm_form}
         invite_form={@invite_form}
         topic_form={@topic_form}
+        search_form={@search_form}
+        search_results={@search_results}
+        room_members={@room_members}
         discoverable_rooms={@discoverable_rooms}
         active_room={@active_room}
       />
@@ -244,11 +348,7 @@ defmodule FreechatWeb.ChatLive do
                   />
                   <span class="truncate">{entry.name}</span>
                 </span>
-                <span
-                  :if={entry.unread?}
-                  class="size-2 rounded-full bg-indigo-400 shrink-0"
-                  title="Unread"
-                />
+                <.room_badges unread?={entry.unread?} mention_count={entry.mention_count} />
               </.link>
             </li>
           </ul>
@@ -289,11 +389,7 @@ defmodule FreechatWeb.ChatLive do
                 ]}
               >
                 <span class="truncate">{entry.label}</span>
-                <span
-                  :if={entry.unread?}
-                  class="size-2 rounded-full bg-indigo-400 shrink-0"
-                  title="Unread"
-                />
+                <.room_badges unread?={entry.unread?} mention_count={entry.mention_count} />
               </.link>
             </li>
           </ul>
@@ -328,12 +424,33 @@ defmodule FreechatWeb.ChatLive do
     """
   end
 
+  attr :unread?, :boolean, required: true
+  attr :mention_count, :integer, default: 0
+
+  defp room_badges(assigns) do
+    ~H"""
+    <span class="flex items-center gap-1 shrink-0">
+      <span
+        :if={@mention_count > 0}
+        class="rounded-full bg-rose-500/25 border border-rose-500/40 px-1.5 py-0.5 text-[10px] font-bold text-rose-200"
+      >
+        @{@mention_count}
+      </span>
+      <span
+        :if={@unread?}
+        class="size-2 rounded-full bg-indigo-400 shrink-0"
+        title="Unread"
+      />
+    </span>
+    """
+  end
+
   attr :active_room, :map, default: nil
   attr :active_entry, :map, default: nil
 
   defp room_header(assigns) do
     ~H"""
-    <header class="h-14 shrink-0 border-b border-zinc-800 px-6 flex items-center justify-between gap-4 bg-zinc-900/30">
+    <header class="h-14 shrink-0 border-b border-zinc-800 px-4 sm:px-6 flex items-center justify-between gap-3 bg-zinc-900/30">
       <div class="flex items-center gap-3 min-w-0">
         <h1 class="font-bold text-white truncate">
           {(@active_entry && @active_entry.label) || "Freechat"}
@@ -352,7 +469,30 @@ defmodule FreechatWeb.ChatLive do
         </span>
       </div>
 
-      <div :if={@active_room} class="flex items-center gap-2 shrink-0">
+      <div :if={@active_room} class="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          id="open-search-btn"
+          phx-click="open_modal"
+          phx-value-modal="search"
+          title="Search messages"
+          class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white cursor-pointer"
+        >
+          <.icon name="hero-magnifying-glass-mini" class="size-3.5" />
+          <span class="hidden sm:inline">Search</span>
+        </button>
+
+        <button
+          type="button"
+          id="open-members-btn"
+          phx-click="open_modal"
+          phx-value-modal="members"
+          class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white cursor-pointer"
+        >
+          <.icon name="hero-users-mini" class="size-3.5" />
+          <span class="hidden sm:inline">Members</span>
+        </button>
+
         <button
           type="button"
           id="edit-topic-btn"
@@ -361,7 +501,7 @@ defmodule FreechatWeb.ChatLive do
           class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white cursor-pointer"
         >
           <.icon name="hero-pencil-square-mini" class="size-3.5" />
-          <span>Topic</span>
+          <span class="hidden sm:inline">Topic</span>
         </button>
 
         <button
@@ -373,7 +513,17 @@ defmodule FreechatWeb.ChatLive do
           class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white cursor-pointer"
         >
           <.icon name="hero-user-plus-mini" class="size-3.5" />
-          <span>Invite</span>
+          <span class="hidden sm:inline">Invite</span>
+        </button>
+
+        <button
+          :if={@active_room.kind in [:public, :private] && @active_room.name != "general"}
+          type="button"
+          id="leave-room-btn"
+          phx-click="leave_room"
+          class="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-950/30 px-2.5 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-900/50 cursor-pointer"
+        >
+          <span>Leave</span>
         </button>
       </div>
     </header>
@@ -455,6 +605,9 @@ defmodule FreechatWeb.ChatLive do
   attr :dm_form, :any, required: true
   attr :invite_form, :any, required: true
   attr :topic_form, :any, required: true
+  attr :search_form, :any, required: true
+  attr :search_results, :list, required: true
+  attr :room_members, :list, required: true
   attr :discoverable_rooms, :list, required: true
   attr :active_room, :map, default: nil
 
@@ -464,7 +617,7 @@ defmodule FreechatWeb.ChatLive do
       id="chat-modal"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
     >
-      <div class="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl space-y-5">
+      <div class="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl space-y-5 max-h-[85vh] overflow-y-auto">
         <div class="flex items-center justify-between">
           <h2 class="text-lg font-bold text-white">{modal_title(@modal, @active_room)}</h2>
           <button
@@ -592,6 +745,71 @@ defmodule FreechatWeb.ChatLive do
             <.button type="submit">Save Topic</.button>
           </div>
         </.form>
+
+        <div :if={@modal == :search} class="space-y-4">
+          <.form
+            for={@search_form}
+            id="search-messages-form"
+            phx-submit="search_messages"
+            class="flex items-end gap-2"
+          >
+            <div class="flex-1">
+              <.input
+                field={@search_form[:query]}
+                type="text"
+                label="Search Query"
+                placeholder="Search across your rooms..."
+                required
+              />
+            </div>
+            <.button type="submit">Search</.button>
+          </.form>
+
+          <div id="search-results" class="space-y-2">
+            <p :if={@search_results == []} class="text-xs text-zinc-500">
+              No matching messages yet.
+            </p>
+            <button
+              :for={hit <- @search_results}
+              type="button"
+              phx-click="jump_to_room"
+              phx-value-room-id={hit.room.id}
+              class="w-full text-left rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 hover:border-indigo-500/50 cursor-pointer space-y-1"
+            >
+              <div class="flex items-center justify-between text-xs">
+                <span class="font-semibold text-indigo-300">{hit.room_label}</span>
+                <span class="text-zinc-500">
+                  @{hit.message.user && hit.message.user.username} · {Calendar.strftime(
+                    hit.message.inserted_at,
+                    "%Y-%m-%d %H:%M"
+                  )}
+                </span>
+              </div>
+              <p class="text-sm text-zinc-200">{hit.snippet}</p>
+            </button>
+          </div>
+        </div>
+
+        <div :if={@modal == :members} class="space-y-2">
+          <div
+            :for={entry <- @room_members}
+            class="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/60 px-3 py-2"
+          >
+            <div class="min-w-0">
+              <p class="text-sm font-semibold text-white truncate">@{entry.user.username}</p>
+              <p :if={entry.user.display_name} class="text-xs text-zinc-400 truncate">
+                {entry.user.display_name}
+              </p>
+            </div>
+            <span class={[
+              "rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase",
+              entry.role == :owner && "bg-indigo-500/20 text-indigo-300",
+              entry.role != :owner && "bg-zinc-800 text-zinc-400"
+            ]}>
+              {entry.role}
+            </span>
+          </div>
+        </div>
       </div>
     </div>
     """
@@ -619,32 +837,173 @@ defmodule FreechatWeb.ChatLive do
     end
   end
 
-  def handle_event("open_modal", %{"modal" => modal}, socket) do
-    modal_atom =
-      case modal do
-        "new_channel" -> :new_channel
-        "browse_channels" -> :browse_channels
-        "new_dm" -> :new_dm
-        "invite" -> :invite
-        "edit_topic" -> :edit_topic
-        _ -> nil
+  def handle_event("typing", %{"message" => %{"body" => body}}, socket) do
+    room_id = socket.assigns.active_room_id
+    now_ms = System.monotonic_time(:millisecond)
+    last_sent = socket.assigns.last_typing_sent_at
+
+    should_send? =
+      connected?(socket) and is_binary(room_id) and String.trim(body) != "" and
+        (is_nil(last_sent) or now_ms - last_sent >= @typing_throttle_ms)
+
+    socket =
+      if should_send? do
+        :ok = Chat.broadcast_typing(socket.assigns.current_scope, room_id)
+        assign(socket, :last_typing_sent_at, now_ms)
+      else
+        socket
       end
 
+    {:noreply, assign(socket, :message_form, to_form(%{"body" => body}, as: "message"))}
+  end
+
+  def handle_event("load_older_messages", _params, socket) do
+    scope = socket.assigns.current_scope
+    room_id = socket.assigns.active_room_id
+    before_id = socket.assigns.oldest_message_id
+
+    if is_binary(room_id) and is_binary(before_id) do
+      {:ok, %{messages: older, has_more?: has_more?}} =
+        Chat.list_messages_page(scope, room_id, limit: @page_limit, before_id: before_id)
+
+      next_oldest = (List.first(older) && List.first(older).id) || before_id
+
+      socket =
+        older
+        |> Enum.reverse()
+        |> Enum.reduce(socket, fn msg, acc -> stream_insert(acc, :messages, msg, at: 0) end)
+        |> assign(:has_more_messages, has_more?)
+        |> assign(:oldest_message_id, next_oldest)
+
+      {:noreply, socket}
+    else
+      {:noreply, assign(socket, :has_more_messages, false)}
+    end
+  end
+
+  def handle_event("start_edit_message", %{"id" => message_id}, socket) do
+    scope = socket.assigns.current_scope
+
+    case Enum.find(
+           elem(Chat.list_messages(scope, socket.assigns.active_room_id, limit: 200), 1),
+           &(&1.id == message_id)
+         ) do
+      %{user_id: uid} = msg when uid == scope.user.id ->
+        {:noreply,
+         socket
+         |> assign(:editing_message, msg)
+         |> assign(:edit_form, to_form(%{"body" => msg.body}, as: "edit"))}
+
+      _ ->
+        {:noreply, socket}
+    end
+  end
+
+  def handle_event("cancel_edit_message", _params, socket) do
+    {:noreply,
+     assign(socket, editing_message: nil, edit_form: to_form(%{"body" => ""}, as: "edit"))}
+  end
+
+  def handle_event("save_edit_message", %{"edit" => %{"body" => body}}, socket) do
+    scope = socket.assigns.current_scope
+
+    case socket.assigns.editing_message do
+      %{id: message_id} ->
+        case Chat.edit_message(scope, message_id, body) do
+          {:ok, updated} ->
+            {:noreply,
+             socket
+             |> stream_insert(:messages, updated)
+             |> assign(:editing_message, nil)
+             |> assign(:edit_form, to_form(%{"body" => ""}, as: "edit"))}
+
+          {:error, _reason} ->
+            {:noreply, put_flash(socket, :error, "Could not update message.")}
+        end
+
+      nil ->
+        {:noreply, socket}
+    end
+  end
+
+  def handle_event("delete_message", %{"id" => message_id}, socket) do
+    scope = socket.assigns.current_scope
+
+    case Chat.delete_message(scope, message_id) do
+      {:ok, %{id: id}} ->
+        {:noreply,
+         socket
+         |> stream_delete_by_dom_id(:messages, "messages-#{id}")
+         |> assign(:rooms, Chat.list_sidebar_rooms(scope))}
+
+      {:error, _reason} ->
+        {:noreply, put_flash(socket, :error, "Could not delete message.")}
+    end
+  end
+
+  def handle_event("open_modal", %{"modal" => modal}, socket) do
+    scope = socket.assigns.current_scope
+    modal_atom = parse_modal_name(modal)
     topic_val = (socket.assigns.active_room && socket.assigns.active_room.topic) || ""
+
+    members =
+      if modal_atom == :members and is_binary(socket.assigns.active_room_id) do
+        case Chat.list_room_members(scope, socket.assigns.active_room_id) do
+          {:ok, list} -> list
+          _ -> []
+        end
+      else
+        []
+      end
 
     {:noreply,
      socket
      |> assign(:modal, modal_atom)
      |> assign(:modal_error, nil)
-     |> assign(
-       :discoverable_rooms,
-       Chat.list_discoverable_public_rooms(socket.assigns.current_scope)
-     )
+     |> assign(:room_members, members)
+     |> assign(:discoverable_rooms, Chat.list_discoverable_public_rooms(scope))
      |> assign(:topic_form, to_form(%{"topic" => topic_val}, as: "topic"))}
   end
 
   def handle_event("close_modal", _params, socket) do
     {:noreply, assign(socket, modal: nil, modal_error: nil)}
+  end
+
+  def handle_event("search_messages", %{"search" => %{"query" => query}}, socket) do
+    scope = socket.assigns.current_scope
+    results = Chat.search_messages(scope, query, limit: 20)
+
+    {:noreply,
+     socket
+     |> assign(:search_form, to_form(%{"query" => query}, as: "search"))
+     |> assign(:search_results, results)}
+  end
+
+  def handle_event("jump_to_room", %{"room-id" => room_id}, socket) do
+    {:noreply,
+     socket
+     |> assign(:modal, nil)
+     |> assign(:modal_error, nil)
+     |> push_patch(to: ~p"/rooms/#{room_id}")}
+  end
+
+  def handle_event("leave_room", _params, socket) do
+    scope = socket.assigns.current_scope
+    room_id = socket.assigns.active_room_id
+
+    case Chat.leave_room(scope, room_id) do
+      :ok ->
+        {:noreply,
+         socket
+         |> put_flash(:info, "Left channel.")
+         |> push_patch(to: ~p"/")}
+
+      {:error, :cannot_leave_general} ->
+        {:noreply, put_flash(socket, :error, "Cannot leave #general.")}
+
+      {:error, _reason} ->
+        {:noreply, put_flash(socket, :error, "Could not leave channel.")}
+    end
   end
 
   def handle_event("create_channel", %{"channel" => params}, socket) do
@@ -738,14 +1097,66 @@ defmodule FreechatWeb.ChatLive do
 
     if message.room_id == socket.assigns.active_room_id do
       _ = Chat.mark_room_read(scope, message.room_id)
+      typing_users = Map.delete(socket.assigns.typing_users, message.user_id)
 
       {:noreply,
        socket
        |> stream_insert(:messages, message)
+       |> assign(:typing_users, typing_users)
        |> assign(:rooms, Chat.list_sidebar_rooms(scope))}
     else
       {:noreply, socket}
     end
+  end
+
+  def handle_info({:message_updated, message}, socket) do
+    if message.room_id == socket.assigns.active_room_id do
+      {:noreply, stream_insert(socket, :messages, message)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_info({:message_deleted, %{id: id, room_id: room_id}}, socket) do
+    if room_id == socket.assigns.active_room_id do
+      {:noreply,
+       socket
+       |> stream_delete_by_dom_id(:messages, "messages-#{id}")
+       |> assign(:rooms, Chat.list_sidebar_rooms(socket.assigns.current_scope))}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_info({:user_typing, %{room_id: room_id, user_id: uid, username: uname}}, socket) do
+    if room_id == socket.assigns.active_room_id and uid != socket.assigns.current_user.id do
+      Process.send_after(self(), {:clear_typing, uid}, @typing_ttl_ms)
+
+      typing =
+        Map.put(socket.assigns.typing_users, uid, %{
+          username: uname,
+          at: System.monotonic_time(:millisecond)
+        })
+
+      {:noreply, assign(socket, :typing_users, typing)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_info({:clear_typing, uid}, socket) do
+    now_ms = System.monotonic_time(:millisecond)
+
+    typing =
+      case Map.get(socket.assigns.typing_users, uid) do
+        %{at: at} when now_ms - at >= @typing_ttl_ms - 100 ->
+          Map.delete(socket.assigns.typing_users, uid)
+
+        _ ->
+          socket.assigns.typing_users
+      end
+
+    {:noreply, assign(socket, :typing_users, typing)}
   end
 
   def handle_info({:room_activity, _room_id, _inserted_at}, socket) do
@@ -759,6 +1170,17 @@ defmodule FreechatWeb.ChatLive do
      socket
      |> assign(:rooms, Chat.list_sidebar_rooms(scope))
      |> assign(:discoverable_rooms, Chat.list_discoverable_public_rooms(scope))}
+  end
+
+  def handle_info({:room_removed, room_id}, socket) do
+    scope = socket.assigns.current_scope
+    rooms = Chat.list_sidebar_rooms(scope)
+
+    if socket.assigns.active_room_id == room_id do
+      {:noreply, socket |> assign(:rooms, rooms) |> push_patch(to: ~p"/")}
+    else
+      {:noreply, assign(socket, :rooms, rooms)}
+    end
   end
 
   def handle_info({:room_updated, room}, socket) do
@@ -805,7 +1227,9 @@ defmodule FreechatWeb.ChatLive do
       :ok = Chat.switch_room_subscription(old_id, room_id)
     end
 
-    {:ok, messages} = Chat.list_messages(scope, room_id, limit: 100)
+    {:ok, %{messages: messages, has_more?: has_more?}} =
+      Chat.list_messages_page(scope, room_id, limit: @page_limit)
+
     :ok = Chat.mark_room_read(scope, room_id)
     rooms = Chat.list_sidebar_rooms(scope)
     active_entry = Enum.find(rooms, &(&1.id == room_id))
@@ -815,6 +1239,10 @@ defmodule FreechatWeb.ChatLive do
     |> assign(:active_entry, active_entry)
     |> assign(:active_room, active_entry && active_entry.room)
     |> assign(:rooms, rooms)
+    |> assign(:has_more_messages, has_more?)
+    |> assign(:oldest_message_id, List.first(messages) && List.first(messages).id)
+    |> assign(:editing_message, nil)
+    |> assign(:typing_users, %{})
     |> assign(:page_title, (active_entry && active_entry.label) || "Chat")
     |> stream(:messages, messages, reset: true)
   end
@@ -839,12 +1267,42 @@ defmodule FreechatWeb.ChatLive do
     end
   end
 
+  defp parse_modal_name("new_channel"), do: :new_channel
+  defp parse_modal_name("browse_channels"), do: :browse_channels
+  defp parse_modal_name("new_dm"), do: :new_dm
+  defp parse_modal_name("invite"), do: :invite
+  defp parse_modal_name("edit_topic"), do: :edit_topic
+  defp parse_modal_name("search"), do: :search
+  defp parse_modal_name("members"), do: :members
+  defp parse_modal_name(_), do: nil
+
+  defp can_delete_message?(message, current_user, active_entry) do
+    message.user_id == current_user.id or (active_entry != nil and active_entry.role == :owner)
+  end
+
+  defp format_typing_users(typing_users) do
+    names =
+      typing_users
+      |> Map.values()
+      |> Enum.map(&"@#{&1.username}")
+      |> Enum.sort()
+
+    case names do
+      [one] -> "#{one} is typing..."
+      [a, b] -> "#{a} and #{b} are typing..."
+      many -> "#{Enum.join(Enum.take(many, 2), ", ")} and others are typing..."
+    end
+  end
+
   defp modal_title(:new_channel, _), do: "Create a Channel"
   defp modal_title(:browse_channels, _), do: "Browse Public Channels"
   defp modal_title(:new_dm, _), do: "Start a Direct Message"
   defp modal_title(:invite, %{name: name}), do: "Invite to ##{name}"
   defp modal_title(:invite, _), do: "Invite Member"
   defp modal_title(:edit_topic, _), do: "Edit Room Topic"
+  defp modal_title(:search, _), do: "Search Messages"
+  defp modal_title(:members, %{name: name}), do: "##{name} Members"
+  defp modal_title(:members, _), do: "Room Members"
 
   defp sender_name(%{display_name: name}) when is_binary(name) and name != "", do: name
   defp sender_name(%{username: username}), do: username

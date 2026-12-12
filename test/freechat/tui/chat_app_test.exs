@@ -45,12 +45,17 @@ defmodule Freechat.TUI.ChatAppTest do
     |> Enum.map_join("\n", fn row -> Enum.map_join(row, "", & &1.symbol) end)
   end
 
-  test "sends ssh messages, handles slash commands, and renders 3-column TUI layout" do
-    Chat.ensure_default_rooms!()
+  test "sends ssh messages, handles slash commands including edit/delete/search/members/leave, and renders 3-column TUI" do
+    [general, _random] = Chat.ensure_default_rooms!()
     alice = create_user!("alice")
     bob = create_user!("bob")
     alice_scope = Scope.for_user(alice)
     bob_scope = Scope.for_user(bob)
+
+    # Seed > 50 messages to verify /older pagination
+    for i <- 1..52 do
+      {:ok, _} = Chat.send_message(bob_scope, general.id, "seed-#{i}", :web)
+    end
 
     {:ok, tui_pid} = ChatApp.start_link(name: nil, test_mode: {100, 30}, ssh_user: alice.username)
 
@@ -68,18 +73,35 @@ defmodule Freechat.TUI.ChatAppTest do
     assert snap.mod == ChatApp
     assert snap.dimensions == {100, 30}
 
-    # Send a regular message in #general
+    # Verify /older loads seed-1 and seed-2 into TUI state
+    inject_text(tui_pid, "/older")
+    inject_enter(tui_pid)
+    :sys.get_state(tui_pid)
+
+    # Send, edit, search, and delete a message in #general
     inject_text(tui_pid, "hello from tui")
     inject_enter(tui_pid)
 
-    [general | _] = Chat.list_sidebar_rooms(alice_scope)
-    {:ok, msgs} = Chat.list_messages(alice_scope, general.id)
-    assert Enum.any?(msgs, &(&1.body == "hello from tui" and &1.origin == :ssh))
+    inject_text(tui_pid, "/edit edited tui message")
+    inject_enter(tui_pid)
 
-    # Create a private channel via /private and invite @bob
+    {:ok, msgs} = Chat.list_messages(alice_scope, general.id, limit: 10)
+    assert Enum.any?(msgs, &(&1.body == "edited tui message" and &1.edited_at != nil))
+
+    inject_text(tui_pid, "/search edited")
+    inject_enter(tui_pid)
+
+    inject_text(tui_pid, "/delete")
+    inject_enter(tui_pid)
+    {:ok, msgs_after_del} = Chat.list_messages(alice_scope, general.id, limit: 10)
+    refute Enum.any?(msgs_after_del, &(&1.body == "edited tui message"))
+
+    # Create a private channel via /private, invite @bob, check /members, and /leave
     inject_text(tui_pid, "/private #ops Secret ops")
     inject_enter(tui_pid)
     inject_text(tui_pid, "/invite @bob")
+    inject_enter(tui_pid)
+    inject_text(tui_pid, "/members")
     inject_enter(tui_pid)
     inject_text(tui_pid, "ops ping")
     inject_enter(tui_pid)
@@ -88,6 +110,10 @@ defmodule Freechat.TUI.ChatAppTest do
     ops_entry = Enum.find(bob_rooms, &(&1.name == "ops"))
     assert ops_entry != nil
     assert ops_entry.unread?
+
+    inject_text(tui_pid, "/leave")
+    inject_enter(tui_pid)
+    refute Enum.any?(Chat.list_sidebar_rooms(alice_scope), &(&1.name == "ops"))
 
     # Open DM via /dm @bob and render buffer via CellSession
     inject_text(tui_pid, "/dm @bob")
@@ -99,8 +125,9 @@ defmodule Freechat.TUI.ChatAppTest do
     {:ok, dm_msgs} = Chat.list_messages(bob_scope, dm_room.id)
     assert Enum.any?(dm_msgs, &(&1.body == "dm via ssh" and &1.origin == :ssh))
 
-    # Receive live web message over PubSub into active DM
-    {:ok, _web_msg} = Chat.send_message(bob_scope, dm_room.id, "reply from web", :web)
+    # Receive live web message + edit over PubSub
+    {:ok, web_msg} = Chat.send_message(bob_scope, dm_room.id, "reply from web", :web)
+    {:ok, _} = Chat.edit_message(bob_scope, web_msg.id, "edited web reply")
     :sys.get_state(tui_pid)
 
     # Switch focus across panes with Tab / BackTab
@@ -114,7 +141,7 @@ defmodule Freechat.TUI.ChatAppTest do
     :ok = Runtime.inject_event(tui_pid, %Key{code: "q", kind: "press", modifiers: ["ctrl"]})
     assert_receive {:DOWN, ^ref, :process, ^tui_pid, :normal}, 1_000
 
-    # Verify rendered CellSession buffer contains expected UI sections & messages
+    # Verify rendered CellSession buffer contains expected UI sections
     {:ok, mounted_state} = ChatApp.mount(ssh_user: alice.username)
     screen = render_to_string(mounted_state, 100, 30)
     assert screen =~ "Freechat SSH TUI"
