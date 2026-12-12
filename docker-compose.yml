@@ -1,0 +1,69 @@
+services:
+  freechat-primary:
+    build: .
+    container_name: freechat-primary
+    hostname: freechat-primary
+    ports:
+      - "4000:4000"
+      - "2222:2222"
+    environment:
+      PHX_HOST: localhost
+      PHX_SERVER: "true"
+      PORT: "4000"
+      SSH_ENABLED: "true"
+      SSH_PORT: "2222"
+      SSH_SYSTEM_DIR: /var/lib/freechat/ssh
+      DATABASE_PATH: /var/lib/freechat/freechat.db
+      SECRET_KEY_BASE: "replace-with-a-64-byte-secret-from-mix-phx-gen-secret-for-prod-123456"
+      FREECHAT_CLUSTER_MODE: rpc
+      FREECHAT_DB_ROLE: primary
+      CLUSTER_NODES: "freechat@freechat-primary,freechat@freechat-worker"
+      RELEASE_DISTRIBUTION: name
+      RELEASE_NODE: freechat@freechat-primary
+      RELEASE_COOKIE: freechat-compose-cluster-cookie
+    volumes:
+      - freechat_primary_data:/var/lib/freechat
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4000/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  freechat-worker:
+    build: .
+    container_name: freechat-worker
+    hostname: freechat-worker
+    depends_on:
+      freechat-primary:
+        condition: service_healthy
+    ports:
+      - "4001:4001"
+      - "2223:2223"
+    environment:
+      PHX_HOST: localhost
+      PHX_SERVER: "true"
+      PORT: "4001"
+      SSH_ENABLED: "true"
+      SSH_PORT: "2223"
+      SSH_SYSTEM_DIR: /var/lib/freechat/ssh
+      SECRET_KEY_BASE: "replace-with-a-64-byte-secret-from-mix-phx-gen-secret-for-prod-123456"
+      FREECHAT_CLUSTER_MODE: rpc
+      FREECHAT_DB_ROLE: worker
+      FREECHAT_PRIMARY_NODE: freechat@freechat-primary
+      CLUSTER_NODES: "freechat@freechat-primary,freechat@freechat-worker"
+      RELEASE_DISTRIBUTION: name
+      RELEASE_NODE: freechat@freechat-worker
+      RELEASE_COOKIE: freechat-compose-cluster-cookie
+    volumes:
+      - freechat_worker_ssh:/var/lib/freechat/ssh
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4001/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  freechat_primary_data:
+  freechat_worker_ssh:
