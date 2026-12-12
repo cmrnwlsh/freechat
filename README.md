@@ -4,14 +4,20 @@ An open-source, real-time chat application built with **Elixir 1.19 / OTP 28**, 
 
 Designed to run effortlessly on a **single node** (zero external database or broker dependencies) and scale horizontally across a **multi-node BEAM cluster** via `:erpc` write/read routing or LiteFS read replicas.
 
-## Features (v1)
+## Features
 
-- **Dual Interface, Unified State**: Real-time 3-column chat experience on Phoenix LiveView (Web) and `ExRatatui.SSH.Daemon` (SSH TUI) powered by shared contexts (`Freechat.Accounts`, `Freechat.Chat`) and `Phoenix.PubSub`.
-- **Single Account Across Web & SSH**: Username/password registration and login (`bcrypt_elixir`), plus SSH public key CRUD in Web `/settings` (`user_ssh_keys` via OTP 28 `:ssh_file.decode/2`) with SSH password authentication fallback.
-- **Channels, DMs & Presence**: Public channels (`#general`, `#random`, plus discovery & creation), private invite-only channels, idempotent 1:1 DMs, cross-transport unread tracking (`last_read_at`), message origin tags (`web` / `ssh`), and live `Phoenix.Presence` showing `web` / `ssh` badges.
+- **Dual Interface, Unified State**: Real-time 3-column chat experience on Phoenix LiveView (Web, with responsive mobile slide-over drawers) and `ExRatatui.SSH.Daemon` (SSH TUI) powered by shared contexts (`Freechat.Accounts`, `Freechat.Chat`), `Phoenix.PubSub`, and `FreechatWeb.Presence`.
+- **Single Account Across Web & SSH**: Username/password registration and login (`bcrypt_elixir`), SSH public key management in Web `/settings` (`user_ssh_keys` via OTP 28 `:ssh_file.decode/2`), and ETS-backed rate limiting (`Freechat.RateLimiter`) across web login/registration, SSH auth, and chat bursts.
+- **Daily-Driver Messaging & Search**:
+  - SQLite **FTS5 full-text message search** across rooms you belong to (`Cmd/Ctrl+K` in Web, `/search <query>` in SSH).
+  - Cursor-based message pagination (`Load older messages` in Web, `/older` and `PageUp`/`PageDown` with live `Scrollbar` in SSH).
+  - Message editing and deletion (`(edited)` marker, channel-owner moderation, `/edit`, `/delete`).
+  - `@username` mention highlighting, per-room mention unread count badges (`@N`), real-time typing indicators, room member roster (`/members`), and leaving channels with automatic owner promotion.
+  - XSS-safe Markdown & mention formatting (`FreechatWeb.MessageFormatter`) in Web and styled inline spans in SSH.
+- **Rich SSH TUI Widgets (`ExRatatui`)**: `SlashCommands` autocomplete popup on `/` (`Up`/`Down`/`Tab`/`Esc`), `Scrollbar`, and centered `Popup` + `Markdown` modal overlays (`F1`, `/help`, `/members`, `/search`).
 - **SQLite That Scales (`Freechat.DB`)**:
   - `single` mode: local SQLite WAL mode with zero external dependencies.
-  - `rpc` mode: one primary node + stateless worker nodes routing DB operations over Distributed Erlang `:erpc` with explicit `{mod, fun, args}` tuples.
+  - `rpc` mode: one primary node + stateless worker nodes routing DB operations over Distributed Erlang `:erpc` with explicit `{mod, fun, args}` tuples (verified by automated OTP 28 `:peer` cluster tests).
   - `litefs` mode: local SQLite read replicas per node with `.primary` lease write forwarding.
 
 ## Quickstart (Single Node)
@@ -31,22 +37,19 @@ mix phx.server
 ssh <username>@localhost -p 2222
 ```
 
-### SSH TUI Keybindings & Slash Commands
+### Shortcuts & SSH TUI Slash Commands
 
-- `Tab` / `Shift+Tab`: cycle focus between **Composer**, **Rooms**, and **Online Users**
-- `j`/`k` or `↑`/`↓` + `Enter`: switch channels/DMs (Rooms pane) or open a 1:1 DM (Online Users pane)
-- `PageUp` / `PageDown`: scroll message history
-- `Ctrl+Q` or `Ctrl+C`: disconnect cleanly
-- Slash commands in Composer:
-  - `/join #room`
-  - `/create #room [topic]`
-  - `/private #room [topic]`
-  - `/invite @user`
-  - `/dm @user`
-  - `/topic <text>`
-  - `/rooms`
-  - `/help`
-  - `/quit`
+- **Web shortcuts**: `Cmd/Ctrl+K` opens full-text search; `Escape` closes modals and mobile drawers.
+- **SSH TUI keybindings**:
+  - `Tab` / `Shift+Tab`: cycle focus between **Composer**, **Rooms**, and **Online Users** (or accept slash autocomplete)
+  - `j`/`k` or `↑`/`↓` + `Enter`: switch channels/DMs (Rooms pane), open a DM (Online Users pane), or select autocomplete command
+  - `PageUp` / `PageDown`: scroll message history
+  - `F1`: open help overlay (`Esc`, `q`, or `Enter` to close overlays)
+  - `Ctrl+Q` or `Ctrl+C`: disconnect cleanly
+- **SSH slash commands**:
+  - `/join #room`, `/create #room [topic]`, `/private #room [topic]`, `/invite @user`, `/leave`
+  - `/dm @user`, `/topic <text>`, `/members`, `/rooms`
+  - `/search <query>`, `/older`, `/edit <text>`, `/delete`, `/help`, `/quit`
 
 ## 2-Node Local BEAM Cluster (`rpc` Mode)
 
@@ -62,21 +65,27 @@ Or run an automated health + `:erpc` + SSH smoke test:
 ./scripts/dev_cluster.sh --smoke-test
 ```
 
-## Docker & LiteFS
+## Docker, Online Backups & LiteFS
 
-Run the 2-node cluster with Docker Compose:
+Run the 2-node healthchecked cluster with Docker Compose:
 
 ```bash
-docker compose up --build
+docker compose up -d --build --wait
 ```
 
-For multi-region/multi-node local-read replicas using LiteFS, see the reference configuration in [`litefs.yml`](litefs.yml).
+Create an online, consistent SQLite snapshot on a running primary node using `VACUUM INTO`:
 
-## Development & Branch Workflow
+```bash
+docker exec freechat-primary /app/bin/freechat rpc 'Freechat.Release.backup("/var/lib/freechat/backup.db")'
+```
 
-- `main`: production/release branch (updated via reviewed PRs from `dev`).
+For multi-region/multi-node local-read replicas using LiteFS, see [`litefs.yml`](litefs.yml).
+
+## Development & Release Workflow
+
+- `main`: production/release branch (updated via reviewed PRs from `dev`). Pushes and version tags (`v*`) trigger `.github/workflows/release.yml` to build and publish images to GHCR (`ghcr.io/<owner>/<repo>`).
 - `dev`: long-running integration branch; create feature branches off `dev`.
-- CI (`.github/workflows/ci.yml`) runs `mix format --check-formatted`, `mix compile --warnings-as-errors`, `mix credo --strict`, and `mix test` on pushes and PRs to `dev` and `main`.
+- CI (`.github/workflows/ci.yml`) runs `mix format --check-formatted`, `mix compile --warnings-as-errors`, `mix credo --strict`, and `mix test` (including OTP 28 `:peer` cluster integration tests) on pushes and PRs to `dev` and `main`.
 
 See [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) for the full architecture blueprint.
 

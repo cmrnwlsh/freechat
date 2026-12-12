@@ -32,7 +32,7 @@ RUN mix release
 FROM debian:bookworm-20261123-slim AS runtime
 
 RUN apt-get update -y && \
-    apt-get install -y libstdc++6 openssl libncurses6 sqlite3 locales ca-certificates && \
+    apt-get install -y libstdc++6 openssl libncurses6 sqlite3 curl locales ca-certificates && \
     apt-get clean && rm -f /var/lib/apt/lists/*_* && \
     sed -i '/en_US.UTF-8/s/^# //g' /etc/locale.gen && locale-gen
 
@@ -48,5 +48,8 @@ RUN mkdir -p /var/lib/freechat /var/lib/freechat/ssh
 COPY --from=build /app/_build/prod/rel/freechat ./
 
 EXPOSE 4000 2222
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=5 \
+  CMD curl -fsS "http://127.0.0.1:${PORT:-4000}/healthz" || exit 1
 
 CMD ["/app/bin/freechat", "start"]
