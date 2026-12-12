@@ -9,12 +9,15 @@ defmodule FreechatWeb.UserLoginLive do
   def mount(_params, _session, socket) do
     username = Phoenix.Flash.get(socket.assigns.flash, :username)
     form = to_form(%{"username" => username}, as: "user")
-    ssh_port = Application.get_env(:freechat, :ssh, []) |> Keyword.get(:port, 2222)
+    ssh_cfg = Application.get_env(:freechat, :ssh, [])
+    ssh_port = Keyword.get(ssh_cfg, :public_port) || Keyword.get(ssh_cfg, :port, 2222)
+    ssh_host = FreechatWeb.Endpoint.config(:url)[:host] || "localhost"
 
     {:ok,
      socket
      |> assign(:page_title, "Sign In")
      |> assign(:ssh_port, ssh_port)
+     |> assign(:ssh_host, ssh_host)
      |> assign(:form, form), temporary_assigns: [form: form]}
   end
 
@@ -67,7 +70,7 @@ defmodule FreechatWeb.UserLoginLive do
               Prefer your terminal?
             </p>
             <p class="font-mono text-emerald-300">
-              ssh &lt;username&gt;@localhost -p {@ssh_port}
+              ssh &lt;username&gt;@{@ssh_host} -p {@ssh_port}
             </p>
           </div>
         </div>

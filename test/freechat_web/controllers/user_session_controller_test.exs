@@ -13,7 +13,9 @@ defmodule FreechatWeb.UserSessionControllerTest do
     user: user
   } do
     health_conn = get(conn, ~p"/healthz")
-    assert %{"status" => "ok", "db_mode" => "single"} = json_response(health_conn, 200)
+
+    assert %{"status" => "ok", "db_mode" => "single", "db_healthy" => true} =
+             json_response(health_conn, 200)
 
     post_conn =
       post(conn, ~p"/login", %{

@@ -38,6 +38,17 @@ defmodule Freechat.ReleaseTest do
     end
   end
 
+  test "Bootstrap.start_link/1 synchronously ensures default rooms and returns :ignore" do
+    Sandbox.unboxed_run(Freechat.Repo, fn ->
+      assert :ignore = Freechat.Bootstrap.start_link(auto_migrate: true)
+
+      rooms = Freechat.Repo.all(Freechat.Chat.Room)
+      names = Enum.map(rooms, & &1.name)
+      assert "general" in names
+      assert "random" in names
+    end)
+  end
+
   test "backup/2 returns :not_writable_repo when DB role is non-writable worker" do
     prev = Application.get_env(:freechat, Freechat.DB, [])
     Application.put_env(:freechat, Freechat.DB, mode: :rpc, role: :worker, primary_node: node())

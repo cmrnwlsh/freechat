@@ -32,7 +32,7 @@ defmodule FreechatWeb.UserSessionController do
   defp create_session(conn, %{"user" => user_params}, info, opts) do
     username = Map.get(user_params, "username", "")
     password = Map.get(user_params, "password", "")
-    limit_key = {client_ip(conn), String.downcase(String.trim(username))}
+    limit_key = {FreechatWeb.ClientIP.from_conn(conn), String.downcase(String.trim(username))}
 
     with :ok <- maybe_check_login_rate(Keyword.get(opts, :rate_limit?, true), limit_key),
          user when not is_nil(user) <-
@@ -57,8 +57,4 @@ defmodule FreechatWeb.UserSessionController do
 
   defp maybe_check_login_rate(true, key), do: RateLimiter.check_rate(:web_login, key)
   defp maybe_check_login_rate(false, _key), do: :ok
-
-  defp client_ip(conn) do
-    conn.remote_ip |> :inet.ntoa() |> to_string()
-  end
 end
