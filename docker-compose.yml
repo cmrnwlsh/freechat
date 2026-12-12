@@ -23,13 +23,20 @@ services:
       RELEASE_COOKIE: freechat-compose-cluster-cookie
     volumes:
       - freechat_primary_data:/var/lib/freechat
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4000/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
 
   freechat-worker:
     build: .
     container_name: freechat-worker
     hostname: freechat-worker
     depends_on:
-      - freechat-primary
+      freechat-primary:
+        condition: service_healthy
     ports:
       - "4001:4001"
       - "2223:2223"
@@ -50,6 +57,12 @@ services:
       RELEASE_COOKIE: freechat-compose-cluster-cookie
     volumes:
       - freechat_worker_ssh:/var/lib/freechat/ssh
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4001/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
 
 volumes:
   freechat_primary_data:
