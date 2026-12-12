@@ -30,7 +30,7 @@ defmodule FreechatWeb.CoreComponents do
       phx-click={JS.push("lv:clear-flash", value: %{key: @kind}) |> hide("##{@id}")}
       role="alert"
       class={[
-        "fixed top-4 right-4 z-50 w-80 sm:w-96 rounded-xl border px-4 py-3 shadow-2xl backdrop-blur cursor-pointer",
+        "fixed top-16 right-4 z-50 max-w-[calc(100vw-2rem)] w-80 sm:w-96 rounded-xl border px-4 py-3 shadow-2xl backdrop-blur cursor-pointer",
         @kind == :info && "bg-emerald-950/90 border-emerald-500/40 text-emerald-100",
         @kind == :error && "bg-rose-950/90 border-rose-500/40 text-rose-100"
       ]}

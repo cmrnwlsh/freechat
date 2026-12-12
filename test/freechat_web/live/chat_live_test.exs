@@ -159,6 +159,7 @@ defmodule FreechatWeb.ChatLiveTest do
     |> render_submit()
 
     rendered = render(lv)
+    assert rendered =~ ~s(whitespace-pre-wrap break-words">Hello <strong)
     assert rendered =~ ~s(<strong class="font-semibold text-white">team</strong>)
 
     assert rendered =~
