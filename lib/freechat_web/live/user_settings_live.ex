@@ -13,7 +13,8 @@ defmodule FreechatWeb.UserSettingsLive do
   def mount(_params, _session, socket) do
     scope = socket.assigns.current_scope
     user = scope.user
-    ssh_port = Application.get_env(:freechat, :ssh, []) |> Keyword.get(:port, 2222)
+    ssh_cfg = Application.get_env(:freechat, :ssh, [])
+    ssh_port = Keyword.get(ssh_cfg, :public_port) || Keyword.get(ssh_cfg, :port, 2222)
     host = FreechatWeb.Endpoint.config(:url)[:host] || "localhost"
 
     password_form =

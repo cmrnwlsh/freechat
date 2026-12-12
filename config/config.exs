@@ -18,7 +18,11 @@ config :freechat, Freechat.Cluster.Connector,
 config :freechat, :ssh,
   enabled: true,
   port: 2222,
+  public_port: 2222,
   system_dir: nil
+
+config :freechat, :trust_proxy_headers, false
+config :freechat, :fly_proxy, false
 
 config :freechat, :rate_limits,
   web_login: {10, 60_000},

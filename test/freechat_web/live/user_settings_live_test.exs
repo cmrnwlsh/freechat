@@ -47,6 +47,15 @@ defmodule FreechatWeb.UserSettingsLiveTest do
     assert Accounts.list_user_ssh_keys(Freechat.Accounts.Scope.for_user(user)) == []
   end
 
+  test "renders the configured public SSH port", %{conn: conn} do
+    prev = Application.get_env(:freechat, :ssh)
+    Application.put_env(:freechat, :ssh, Keyword.put(prev, :public_port, 22))
+    on_exit(fn -> Application.put_env(:freechat, :ssh, prev) end)
+
+    {:ok, _lv, html} = live(conn, ~p"/settings")
+    assert html =~ "ssh alice@localhost -p 22"
+  end
+
   test "rejects invalid SSH keys and validates password updates", %{conn: conn, user: user} do
     {:ok, lv, _html} = live(conn, ~p"/settings")
 

@@ -10,7 +10,7 @@ defmodule FreechatWeb.UserRegistrationLive do
   alias Freechat.RateLimiter
 
   @impl true
-  def mount(_params, _session, socket) do
+  def mount(_params, session, socket) do
     changeset = Accounts.change_user_registration(%User{})
 
     {:ok,
@@ -18,7 +18,7 @@ defmodule FreechatWeb.UserRegistrationLive do
      |> assign(:page_title, "Create Account")
      |> assign(:trigger_submit, false)
      |> assign(:check_errors, false)
-     |> assign(:rate_limit_key, resolve_rate_limit_key(socket))
+     |> assign(:rate_limit_key, FreechatWeb.ClientIP.from_live(socket, session))
      |> assign_form(changeset)}
   end
 
@@ -136,15 +136,6 @@ defmodule FreechatWeb.UserRegistrationLive do
          socket
          |> assign(:check_errors, true)
          |> assign_form(changeset)}
-    end
-  end
-
-  defp resolve_rate_limit_key(socket) do
-    peer_data = if connected?(socket), do: get_connect_info(socket, :peer_data)
-
-    case peer_data do
-      %{address: ip} -> ip |> :inet.ntoa() |> to_string()
-      _ -> "web"
     end
   end
 

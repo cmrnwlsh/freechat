@@ -10,8 +10,6 @@ OTP_DIR="${HOME}/.local/otp-${OTP_VERSION}"
 ELIXIR_DIR="${HOME}/.local/elixir-${ELIXIR_VERSION#v}"
 LOCAL_BIN_EXPORT='export PATH="$HOME/.local/elixir/bin:$HOME/.local/otp/bin:$HOME/.mix/escripts:$PATH"'
 
-sed -i '/case \$- in/,/esac/d' "${HOME}/.bashrc" 2>/dev/null || true
-
 if ! command -v sqlite3 >/dev/null 2>&1; then
   if command -v sudo >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
     sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq

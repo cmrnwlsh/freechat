@@ -9,8 +9,8 @@ defmodule FreechatWeb.Endpoint do
   ]
 
   socket "/live", Phoenix.LiveView.Socket,
-    websocket: [connect_info: [:peer_data, session: @session_options]],
-    longpoll: [connect_info: [:peer_data, session: @session_options]]
+    websocket: [connect_info: [:peer_data, :x_headers, session: @session_options]],
+    longpoll: [connect_info: [:peer_data, :x_headers, session: @session_options]]
 
   plug Plug.Static,
     at: "/",
@@ -26,6 +26,7 @@ defmodule FreechatWeb.Endpoint do
     plug Phoenix.Ecto.CheckRepoStatus, otp_app: :freechat
   end
 
+  plug FreechatWeb.ClientIP
   plug Plug.RequestId
   plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
 

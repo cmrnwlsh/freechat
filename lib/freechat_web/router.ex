@@ -6,6 +6,7 @@ defmodule FreechatWeb.Router do
   pipeline :browser do
     plug :accepts, ["html"]
     plug :fetch_session
+    plug FreechatWeb.ClientIP, :session
     plug :fetch_live_flash
     plug :put_root_layout, html: {FreechatWeb.Layouts, :root}
     plug :protect_from_forgery
