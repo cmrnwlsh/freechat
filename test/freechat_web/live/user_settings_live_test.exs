@@ -1,0 +1,71 @@
+defmodule FreechatWeb.UserSettingsLiveTest do
+  use FreechatWeb.ConnCase, async: false
+
+  import Phoenix.LiveViewTest
+
+  alias Freechat.Accounts
+
+  defp generate_ed25519_openssh do
+    {:ECPrivateKey, _, _priv, params, pub_bytes, _} =
+      :public_key.generate_key({:namedCurve, :ed25519})
+
+    pubkey = {{:ECPoint, pub_bytes}, params}
+
+    [{pubkey, [{:comment, ~c"alice@macbook"}]}]
+    |> :ssh_file.encode(:auth_keys)
+    |> to_string()
+    |> String.trim()
+  end
+
+  setup %{conn: conn} do
+    {:ok, user} = Accounts.register_user(%{username: "alice", password: "supersecretpassword"})
+    %{conn: log_in_user(conn, user), user: user}
+  end
+
+  test "displays SSH quickstart command and supports SSH key CRUD", %{conn: conn, user: user} do
+    {:ok, lv, html} = live(conn, ~p"/settings")
+    assert html =~ "ssh alice@localhost -p"
+
+    openssh_pub = generate_ed25519_openssh()
+
+    html =
+      lv
+      |> form("#ssh_key_form", ssh_key: %{title: "MacBook Pro", public_key: openssh_pub})
+      |> render_submit()
+
+    assert html =~ "MacBook Pro"
+    assert html =~ "SHA256:"
+
+    [key] = Accounts.list_user_ssh_keys(Freechat.Accounts.Scope.for_user(user))
+
+    html =
+      lv
+      |> element("#ssh-key-#{key.id} button", "Delete")
+      |> render_click()
+
+    refute html =~ "MacBook Pro"
+    assert Accounts.list_user_ssh_keys(Freechat.Accounts.Scope.for_user(user)) == []
+  end
+
+  test "rejects invalid SSH keys and validates password updates", %{conn: conn, user: user} do
+    {:ok, lv, _html} = live(conn, ~p"/settings")
+
+    bad_html =
+      lv
+      |> form("#ssh_key_form", ssh_key: %{title: "Bad Key", public_key: "not-an-ssh-key"})
+      |> render_submit()
+
+    assert bad_html =~ "must be a valid single OpenSSH public key"
+
+    updated_html =
+      lv
+      |> form("#password_form",
+        current_password: "supersecretpassword",
+        user: %{password: "brandnewpassword123"}
+      )
+      |> render_submit()
+
+    assert updated_html =~ "phx-trigger-action"
+    assert Accounts.get_user_by_username_and_password(user.username, "brandnewpassword123")
+  end
+end

@@ -1,0 +1,9 @@
+_build/
+deps/
+tmp/
+priv/static/assets/
+*.db
+*.db-shm
+*.db-wal
+.git/
+.env

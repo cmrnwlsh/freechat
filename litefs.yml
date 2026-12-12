@@ -1,0 +1,35 @@
+# Reference LiteFS configuration for running Freechat across nodes with
+# local SQLite read replicas and automatic primary write forwarding via :erpc.
+
+fuse:
+  dir: "/litefs"
+
+data:
+  dir: "/var/lib/litefs"
+
+exit-on-error: false
+
+lease:
+  type: "consul"
+  advertise-url: "http://${HOSTNAME}:20202"
+  candidate: ${LITEFS_CANDIDATE:-true}
+  promote: true
+
+  consul:
+    url: "${CONSUL_URL:-http://consul:8500}"
+    key: "litefs/freechat"
+
+proxy:
+  addr: ":8080"
+  target: "localhost:4000"
+  db: "freechat.db"
+
+exec:
+  - cmd: "/app/bin/freechat start"
+    env:
+      FREECHAT_CLUSTER_MODE: "litefs"
+      FREECHAT_LITEFS_DIR: "/litefs"
+      DATABASE_PATH: "/litefs/freechat.db"
+      PORT: "4000"
+      SSH_PORT: "2222"
+      PHX_SERVER: "true"
