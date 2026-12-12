@@ -140,4 +140,45 @@ defmodule FreechatWeb.ChatLiveTest do
     assert render(lv) =~ "#general"
     assert Enum.any?(Chat.list_sidebar_rooms(bob_scope), &(&1.name == "vip-room"))
   end
+
+  test "formats Markdown/mentions safely and toggles mobile nav and users drawers", %{conn: conn} do
+    Chat.ensure_default_rooms!()
+    alice = create_user!("alice")
+
+    {:ok, lv, html} =
+      conn
+      |> log_in_user(alice)
+      |> live(~p"/")
+
+    assert html =~ ~s(phx-hook="GlobalShortcuts")
+
+    lv
+    |> form("#message-form",
+      message: %{body: "Hello **team** and `alice` @alice <script>alert(1)</script>"}
+    )
+    |> render_submit()
+
+    rendered = render(lv)
+    assert rendered =~ ~s(<strong class="font-semibold text-white">team</strong>)
+
+    assert rendered =~
+             ~s(<code class="rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono text-xs text-emerald-300">alice</code>)
+
+    assert rendered =~ "@alice"
+    assert rendered =~ "&lt;script&gt;alert(1)&lt;/script&gt;"
+    refute rendered =~ "<script>alert(1)</script>"
+
+    # Open & close mobile nav drawer
+    refute has_element?(lv, "#mobile-drawer-backdrop")
+    lv |> element("#mobile-nav-btn") |> render_click()
+    assert has_element?(lv, "#mobile-drawer-backdrop")
+    lv |> element("#close-nav-drawer-btn") |> render_click()
+    refute has_element?(lv, "#mobile-drawer-backdrop")
+
+    # Open & close mobile users drawer via backdrop / Escape close_overlays
+    lv |> element("#mobile-users-btn") |> render_click()
+    assert has_element?(lv, "#mobile-drawer-backdrop")
+    lv |> element("#mobile-drawer-backdrop") |> render_click()
+    refute has_element?(lv, "#mobile-drawer-backdrop")
+  end
 end

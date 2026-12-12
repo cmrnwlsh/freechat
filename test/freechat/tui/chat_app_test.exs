@@ -90,6 +90,7 @@ defmodule Freechat.TUI.ChatAppTest do
 
     inject_text(tui_pid, "/search edited")
     inject_enter(tui_pid)
+    :ok = Runtime.inject_event(tui_pid, %Key{code: "esc", kind: "press", modifiers: []})
 
     inject_text(tui_pid, "/delete")
     inject_enter(tui_pid)
@@ -103,6 +104,7 @@ defmodule Freechat.TUI.ChatAppTest do
     inject_enter(tui_pid)
     inject_text(tui_pid, "/members")
     inject_enter(tui_pid)
+    :ok = Runtime.inject_event(tui_pid, %Key{code: "esc", kind: "press", modifiers: []})
     inject_text(tui_pid, "ops ping")
     inject_enter(tui_pid)
 
@@ -151,5 +153,104 @@ defmodule Freechat.TUI.ChatAppTest do
 
     narrow_screen = render_to_string(mounted_state, 70, 24)
     refute narrow_screen =~ "Online ["
+  end
+
+  test "renders SlashCommands autocomplete, F1/Markdown Popup overlays, and Scrollbar" do
+    [general, _random] = Chat.ensure_default_rooms!()
+    alice = create_user!("alice")
+    alice_scope = Scope.for_user(alice)
+
+    for i <- 1..30 do
+      {:ok, _} =
+        Chat.send_message(alice_scope, general.id, "line-#{i} `code` **bold** @alice", :web)
+    end
+
+    {:ok, state} = ChatApp.mount(ssh_user: alice.username)
+
+    widgets = ChatApp.render(state, %Frame{width: 100, height: 20})
+
+    assert Enum.any?(widgets, fn {widget, _rect} ->
+             match?(%ExRatatui.Widgets.Scrollbar{}, widget)
+           end)
+
+    assert render_to_string(state, 100, 20) =~ "line-30"
+
+    # Slash command autocomplete appears on "/", moves with Down, completes on Tab
+    {:noreply, state} = ChatApp.handle_event(%Key{code: "/", kind: "press", modifiers: []}, state)
+    ac_screen = render_to_string(state, 100, 30)
+    assert ac_screen =~ "/help"
+    assert ac_screen =~ "/join"
+
+    {:noreply, state} =
+      ChatApp.handle_event(%Key{code: "down", kind: "press", modifiers: []}, state)
+
+    assert state.autocomplete_idx == 1
+
+    {:noreply, state} =
+      ChatApp.handle_event(%Key{code: "tab", kind: "press", modifiers: []}, state)
+
+    assert state.input_value == "/join "
+
+    # Esc dismisses autocomplete popup
+    :ok = ExRatatui.text_input_set_value(state.input, "/")
+    state = %{state | input_value: "/", autocomplete_idx: 0, autocomplete_dismissed: false}
+    assert render_to_string(state, 100, 30) =~ "Commands"
+
+    {:noreply, state} =
+      ChatApp.handle_event(%Key{code: "esc", kind: "press", modifiers: []}, state)
+
+    assert state.autocomplete_dismissed
+    refute render_to_string(state, 100, 30) =~ "Commands"
+
+    # F1 opens Popup + Markdown help overlay; Esc closes it
+    :ok = ExRatatui.text_input_set_value(state.input, "")
+    state = %{state | input_value: "", autocomplete_dismissed: false}
+
+    {:noreply, state} =
+      ChatApp.handle_event(%Key{code: "f1", kind: "press", modifiers: []}, state)
+
+    assert state.popup.title == "Freechat SSH Help"
+
+    help_widgets = ChatApp.render(state, %Frame{width: 100, height: 30})
+
+    assert Enum.any?(help_widgets, fn {widget, _rect} ->
+             match?(%ExRatatui.Widgets.Popup{}, widget)
+           end)
+
+    help_screen = render_to_string(state, 100, 30)
+    assert help_screen =~ "Keyboard Shortcuts"
+    assert help_screen =~ "Esc to close"
+
+    {:noreply, state} =
+      ChatApp.handle_event(%Key{code: "esc", kind: "press", modifiers: []}, state)
+
+    assert state.popup == nil
+
+    # /search and /members render Markdown popups and dismiss cleanly with q / Enter
+    {:ok, _} = Chat.send_message(alice_scope, general.id, "searchable_token_xyz", :ssh)
+    :ok = ExRatatui.text_input_set_value(state.input, "/search searchable_token_xyz")
+    state = %{state | input_value: "/search searchable_token_xyz"}
+
+    {:noreply, state} =
+      ChatApp.handle_event(%Key{code: "enter", kind: "press", modifiers: []}, state)
+
+    assert state.popup.title == "Search: searchable_token_xyz"
+    assert state.popup.markdown =~ "searchable_token_xyz"
+    {:noreply, state} = ChatApp.handle_event(%Key{code: "q", kind: "press", modifiers: []}, state)
+    assert state.popup == nil
+
+    :ok = ExRatatui.text_input_set_value(state.input, "/members")
+    state = %{state | input_value: "/members"}
+
+    {:noreply, state} =
+      ChatApp.handle_event(%Key{code: "enter", kind: "press", modifiers: []}, state)
+
+    assert state.popup.title == "Room Members (1)"
+    assert state.popup.markdown =~ "@alice"
+
+    {:noreply, state} =
+      ChatApp.handle_event(%Key{code: "enter", kind: "press", modifiers: []}, state)
+
+    assert state.popup == nil
   end
 end

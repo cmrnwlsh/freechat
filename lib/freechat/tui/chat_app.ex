@@ -7,15 +7,11 @@ defmodule Freechat.TUI.ChatApp do
   use ExRatatui.App
 
   alias ExRatatui.Event.{Key, Paste}
-  alias ExRatatui.Layout
-  alias ExRatatui.Layout.Rect
-  alias ExRatatui.Style
-  alias ExRatatui.Text.{Line, Span}
-  alias ExRatatui.Widgets.{Block, Paragraph, TextInput}
-  alias ExRatatui.Widgets.List, as: TuiList
+  alias ExRatatui.Widgets.SlashCommands.Command
   alias Freechat.Accounts
   alias Freechat.Accounts.Scope
   alias Freechat.Chat
+  alias Freechat.TUI.Renderer
   alias FreechatWeb.Presence
 
   @type focus_pane :: :composer | :rooms | :users
@@ -23,6 +19,24 @@ defmodule Freechat.TUI.ChatApp do
   @page_limit 50
   @typing_throttle_ms 2_000
   @typing_ttl_ms 4_000
+
+  @commands [
+    %Command{name: "help", description: "Show keyboard shortcuts and commands", aliases: ["h"]},
+    %Command{name: "join", description: "Join a public #channel"},
+    %Command{name: "create", description: "Create a public #channel [topic]"},
+    %Command{name: "private", description: "Create a private #channel [topic]"},
+    %Command{name: "invite", description: "Invite @user to the current channel"},
+    %Command{name: "dm", description: "Open or create a 1:1 DM with @user"},
+    %Command{name: "topic", description: "Update the active channel topic"},
+    %Command{name: "search", description: "Full-text search across your rooms"},
+    %Command{name: "older", description: "Load older message history"},
+    %Command{name: "edit", description: "Edit your latest message in this room"},
+    %Command{name: "delete", description: "Delete your latest message in this room"},
+    %Command{name: "members", description: "List members of the active room"},
+    %Command{name: "leave", description: "Leave the active channel"},
+    %Command{name: "rooms", description: "List unjoined public channels"},
+    %Command{name: "quit", description: "Disconnect from SSH TUI", aliases: ["q"]}
+  ]
 
   @impl true
   def mount(opts) do
@@ -44,20 +58,24 @@ defmodule Freechat.TUI.ChatApp do
         state = %{
           user: user,
           scope: scope,
-          rooms: Chat.list_sidebar_rooms(scope),
+          rooms: rooms,
           active_room_id: active_room_id,
           active_room: active_room,
           messages: messages,
           has_more_messages: has_more?,
           online_users: Presence.list_online_users(),
           input: ExRatatui.text_input_new(),
+          input_value: "",
           focus: :composer,
           selected_room_idx: 0,
           selected_user_idx: 0,
           scroll_back: 0,
           typing_users: %{},
           last_typing_sent_at: nil,
-          notice: "Welcome to Freechat SSH! Type /help for commands."
+          notice: "Welcome to Freechat SSH! Type /help or press F1 for commands.",
+          popup: nil,
+          autocomplete_idx: 0,
+          autocomplete_dismissed: false
         }
 
         {:ok, state}
@@ -69,23 +87,7 @@ defmodule Freechat.TUI.ChatApp do
 
   @impl true
   def render(state, frame) do
-    area = %Rect{x: 0, y: 0, width: frame.width, height: frame.height}
-    [header_rect, body_rect] = Layout.split(area, :vertical, [{:length, 3}, {:min, 5}])
-
-    panes = split_body_panes(body_rect, frame.width)
-    center_widgets = render_center_pane(state, panes.center)
-
-    base_widgets =
-      [
-        {render_header(state), header_rect},
-        {render_rooms_sidebar(state), panes.rooms}
-      ] ++ center_widgets
-
-    if panes.users do
-      base_widgets ++ [{render_users_sidebar(state), panes.users}]
-    else
-      base_widgets
-    end
+    Renderer.render_frame(state, frame, @commands)
   end
 
   @impl true
@@ -94,42 +96,17 @@ defmodule Freechat.TUI.ChatApp do
     if "ctrl" in mods do
       {:stop, state}
     else
-      handle_focused_key(%Key{code: code, kind: kind, modifiers: mods}, state)
+      route_key_event(%Key{code: code, kind: kind, modifiers: mods}, state)
     end
-  end
-
-  def handle_event(%Key{code: "tab", kind: "press"}, state) do
-    next_focus =
-      case state.focus do
-        :composer -> :rooms
-        :rooms -> :users
-        :users -> :composer
-      end
-
-    {:noreply, %{state | focus: next_focus}}
-  end
-
-  def handle_event(%Key{code: "back_tab", kind: "press"}, state) do
-    prev_focus =
-      case state.focus do
-        :composer -> :users
-        :users -> :rooms
-        :rooms -> :composer
-      end
-
-    {:noreply, %{state | focus: prev_focus}}
-  end
-
-  def handle_event(%Paste{content: content}, state) do
-    if state.focus == :composer do
-      ExRatatui.text_input_insert_str(state.input, content)
-    end
-
-    {:noreply, state}
   end
 
   def handle_event(%Key{kind: kind} = key, state) when kind in ["press", "repeat"] do
-    handle_focused_key(key, state)
+    route_key_event(key, state)
+  end
+
+  def handle_event(%Paste{content: content}, %{popup: nil, focus: :composer} = state) do
+    :ok = ExRatatui.text_input_insert_str(state.input, content)
+    {:noreply, sync_input(state)}
   end
 
   def handle_event(_event, state), do: {:noreply, state}
@@ -277,6 +254,71 @@ defmodule Freechat.TUI.ChatApp do
     end
   end
 
+  defp route_key_event(%Key{code: code}, %{popup: %{}} = state)
+       when code in ["esc", "q", "enter", "f1"] do
+    {:noreply, %{state | popup: nil}}
+  end
+
+  defp route_key_event(_key, %{popup: %{}} = state), do: {:noreply, state}
+
+  defp route_key_event(%Key{code: "f1"}, state), do: {:noreply, open_help_popup(state)}
+
+  defp route_key_event(%Key{code: "tab", kind: "press"}, state) do
+    case Renderer.matching_commands(state, @commands) do
+      [] -> {:noreply, cycle_focus(state, :forward)}
+      matches -> {:noreply, complete_slash_command(state, matches)}
+    end
+  end
+
+  defp route_key_event(%Key{code: "back_tab", kind: "press"}, state) do
+    {:noreply, cycle_focus(state, :backward)}
+  end
+
+  defp route_key_event(%Key{} = key, state), do: handle_focused_key(key, state)
+
+  defp cycle_focus(state, :forward) do
+    next_focus =
+      case state.focus do
+        :composer -> :rooms
+        :rooms -> :users
+        :users -> :composer
+      end
+
+    %{state | focus: next_focus}
+  end
+
+  defp cycle_focus(state, :backward) do
+    prev_focus =
+      case state.focus do
+        :composer -> :users
+        :users -> :rooms
+        :rooms -> :composer
+      end
+
+    %{state | focus: prev_focus}
+  end
+
+  defp complete_slash_command(state, matches) do
+    idx = min(state.autocomplete_idx, length(matches) - 1)
+    cmd = Enum.at(matches, idx) || hd(matches)
+    completed = "/#{cmd.name} "
+    :ok = ExRatatui.text_input_set_value(state.input, completed)
+
+    %{state | input_value: completed, autocomplete_idx: 0, autocomplete_dismissed: false}
+  end
+
+  defp handle_autocomplete_key("up", _matches, state) do
+    %{state | autocomplete_idx: max(state.autocomplete_idx - 1, 0)}
+  end
+
+  defp handle_autocomplete_key("down", matches, state) do
+    %{state | autocomplete_idx: min(state.autocomplete_idx + 1, length(matches) - 1)}
+  end
+
+  defp handle_autocomplete_key("esc", _matches, state) do
+    %{state | autocomplete_dismissed: true}
+  end
+
   defp handle_focused_key(%Key{} = key, %{focus: :rooms} = state) do
     case key.code do
       code when code in ["up", "k"] ->
@@ -322,6 +364,16 @@ defmodule Freechat.TUI.ChatApp do
   end
 
   defp handle_focused_key(%Key{} = key, %{focus: :composer} = state) do
+    matches = Renderer.matching_commands(state, @commands)
+
+    if matches != [] and key.code in ["up", "down", "esc"] do
+      {:noreply, handle_autocomplete_key(key.code, matches, state)}
+    else
+      handle_composer_key(key, state)
+    end
+  end
+
+  defp handle_composer_key(%Key{} = key, state) do
     case key.code do
       "page_up" ->
         handle_page_up(state)
@@ -334,7 +386,7 @@ defmodule Freechat.TUI.ChatApp do
 
       code when code in ["backspace", "delete", "left", "right", "home", "end"] ->
         :ok = ExRatatui.text_input_handle_key(state.input, code)
-        {:noreply, state}
+        {:noreply, sync_input(state)}
 
       code ->
         handle_composer_char(code, key.modifiers, state)
@@ -344,16 +396,26 @@ defmodule Freechat.TUI.ChatApp do
   defp handle_composer_char(code, modifiers, state) do
     if printable_key?(code, modifiers) do
       :ok = ExRatatui.text_input_handle_key(state.input, code)
-      {:noreply, maybe_broadcast_typing(state)}
+      {:noreply, state |> sync_input() |> maybe_broadcast_typing()}
     else
       {:noreply, state}
+    end
+  end
+
+  defp sync_input(state) do
+    new_val = ExRatatui.text_input_get_value(state.input)
+
+    if new_val != state.input_value do
+      %{state | input_value: new_val, autocomplete_idx: 0, autocomplete_dismissed: false}
+    else
+      state
     end
   end
 
   defp maybe_broadcast_typing(%{active_room_id: nil} = state), do: state
 
   defp maybe_broadcast_typing(state) do
-    current_val = ExRatatui.text_input_get_value(state.input)
+    current_val = state.input_value
     now_ms = System.monotonic_time(:millisecond)
 
     should_send? =
@@ -389,6 +451,7 @@ defmodule Freechat.TUI.ChatApp do
   defp submit_composer(state) do
     raw = ExRatatui.text_input_get_value(state.input)
     :ok = ExRatatui.text_input_set_value(state.input, "")
+    state = %{state | input_value: "", autocomplete_idx: 0, autocomplete_dismissed: false}
     text = String.trim(raw)
 
     cond do
@@ -425,14 +488,10 @@ defmodule Freechat.TUI.ChatApp do
     end
   end
 
-  defp dispatch_command("/quit", _arg, state), do: {:stop, state}
+  defp dispatch_command(cmd, _arg, state) when cmd in ["/quit", "/q"], do: {:stop, state}
 
-  defp dispatch_command("/help", _arg, state) do
-    help =
-      "/join #room | /create #room [topic] | /private #room [topic] | /invite @user | /dm @user | /topic <text> | /search <q> | /older | /edit <text> | /delete | /members | /leave | /rooms | /quit"
-
-    {:noreply, %{state | notice: help}}
-  end
+  defp dispatch_command(cmd, _arg, state) when cmd in ["/help", "/h"],
+    do: {:noreply, open_help_popup(state)}
 
   defp dispatch_command("/rooms", _arg, state) do
     discoverable = Chat.list_discoverable_public_rooms(state.scope)
@@ -480,7 +539,34 @@ defmodule Freechat.TUI.ChatApp do
   defp dispatch_command("/leave", _arg, state), do: handle_leave_command(state)
 
   defp dispatch_command(_cmd, _arg, state) do
-    {:noreply, %{state | notice: "Unknown or incomplete command. Type /help for usage."}}
+    {:noreply, %{state | notice: "Unknown or incomplete command. Type /help or press F1."}}
+  end
+
+  defp open_help_popup(state) do
+    %{
+      state
+      | popup: %{title: "Freechat SSH Help", markdown: help_markdown()},
+        notice: "Help overlay open (press Esc, q, or Enter to close)."
+    }
+  end
+
+  defp help_markdown do
+    """
+    ## Keyboard Shortcuts
+
+    - **Tab / Shift+Tab**: Cycle focus between Composer, Rooms, and Online Users
+    - **j / k** or **Up / Down**: Navigate lists or slash-command autocomplete
+    - **PageUp / PageDown**: Scroll timeline history (`/older` loads earlier history)
+    - **F1**: Open this help overlay (`Esc`, `q`, or `Enter` to close)
+    - **Ctrl+Q** or **Ctrl+C**: Disconnect cleanly
+
+    ## Slash Commands
+
+    - `/join #room` · `/create #room [topic]` · `/private #room [topic]`
+    - `/invite @user` · `/dm @user` · `/topic <text>`
+    - `/search <query>` · `/older` · `/edit <text>` · `/delete`
+    - `/members` · `/leave` · `/rooms` · `/quit`
+    """
   end
 
   defp handle_join_command(state, target) do
@@ -531,23 +617,28 @@ defmodule Freechat.TUI.ChatApp do
   end
 
   defp handle_search_command(state, query) do
-    hits = Chat.search_messages(state.scope, query, limit: 5)
+    hits = Chat.search_messages(state.scope, query, limit: 10)
 
-    notice =
+    {notice, markdown} =
       case hits do
         [] ->
-          "No results for '#{query}'."
+          {"No results for '#{query}'.", "No messages matched `#{query}` across your rooms."}
 
         results ->
-          summary =
-            Enum.map_join(results, " | ", fn hit ->
-              "#{hit.room_label}: #{hit.snippet}"
+          summary = Enum.map_join(results, " | ", &"#{&1.room_label}: #{&1.snippet}")
+
+          md_lines =
+            Enum.map_join(results, "\n", fn hit ->
+              username = (hit.message.user && hit.message.user.username) || "unknown"
+              ts = Calendar.strftime(hit.message.inserted_at, "%Y-%m-%d %H:%M")
+              "- **#{hit.room_label}** (`@#{username}` · #{ts}): #{hit.snippet}"
             end)
 
-          "Search (#{length(results)}): #{summary}"
+          {"Search (#{length(results)}): #{summary}",
+           "### Results for `#{query}` (#{length(results)})\n\n#{md_lines}"}
       end
 
-    {:noreply, %{state | notice: notice}}
+    {:noreply, %{state | notice: notice, popup: %{title: "Search: #{query}", markdown: markdown}}}
   end
 
   defp handle_edit_command(state, new_body) do
@@ -595,7 +686,19 @@ defmodule Freechat.TUI.ChatApp do
             "@#{entry.user.username}#{role_tag}"
           end)
 
-        {:noreply, %{state | notice: "Members [#{length(members)}]: #{names}"}}
+        md_lines =
+          Enum.map_join(members, "\n", fn entry ->
+            role_tag = if entry.role == :owner, do: " **(owner)**", else: ""
+            display = if entry.user.display_name, do: " — #{entry.user.display_name}", else: ""
+            "- `@#{entry.user.username}`#{role_tag}#{display}"
+          end)
+
+        {:noreply,
+         %{
+           state
+           | notice: "Members [#{length(members)}]: #{names}",
+             popup: %{title: "Room Members (#{length(members)})", markdown: md_lines}
+         }}
 
       {:error, reason} ->
         {:noreply, %{state | notice: "Could not list members: #{inspect(reason)}"}}
@@ -716,217 +819,6 @@ defmodule Freechat.TUI.ChatApp do
     }
   end
 
-  defp split_body_panes(body_rect, width) when width >= 80 do
-    [rooms, center, users] =
-      Layout.split(body_rect, :horizontal, [{:length, 26}, {:fill, 1}, {:length, 24}])
-
-    %{rooms: rooms, center: center, users: users}
-  end
-
-  defp split_body_panes(body_rect, _width) do
-    [rooms, center] = Layout.split(body_rect, :horizontal, [{:length, 22}, {:fill, 1}])
-    %{rooms: rooms, center: center, users: nil}
-  end
-
-  defp render_header(state) do
-    active_label = current_room_label(state)
-    topic = (state.active_room && state.active_room.topic) || "no topic"
-
-    line =
-      Line.new([
-        Span.new(" Freechat ", style: %Style{fg: :black, bg: :cyan, modifiers: [:bold]}),
-        Span.new(" @#{state.user.username} ", style: %Style{fg: :green, modifiers: [:bold]}),
-        Span.new("· #{active_label} ", style: %Style{fg: :white, modifiers: [:bold]}),
-        Span.new("(#{topic}) ", style: %Style{fg: :dark_gray}),
-        Span.new("· node:#{node()} ", style: %Style{fg: :yellow}),
-        Span.new("· Tab:pane Enter:send Ctrl+Q:quit", style: %Style{fg: :dark_gray})
-      ])
-
-    %Paragraph{
-      text: [line],
-      block: %Block{
-        title: "Freechat SSH TUI",
-        borders: [:all],
-        border_type: :rounded,
-        border_style: %Style{fg: :cyan}
-      }
-    }
-  end
-
-  defp render_rooms_sidebar(state) do
-    items =
-      Enum.map(state.rooms, fn room ->
-        marker = if room.unread?, do: "● ", else: "  "
-        prefix = if room.kind == :private, do: "🔒 ", else: ""
-
-        mention_tag =
-          if Map.get(room, :mention_count, 0) > 0, do: " @#{room.mention_count}", else: ""
-
-        active? = room.id == state.active_room_id
-
-        style =
-          cond do
-            active? -> %Style{fg: :cyan, modifiers: [:bold]}
-            room.unread? -> %Style{fg: :yellow, modifiers: [:bold]}
-            true -> %Style{fg: :gray}
-          end
-
-        Line.new([Span.new("#{marker}#{prefix}#{room.label}#{mention_tag}", style: style)])
-      end)
-
-    %TuiList{
-      items: items,
-      selected: state.selected_room_idx,
-      highlight_symbol: "▸ ",
-      highlight_style: %Style{fg: :black, bg: :cyan, modifiers: [:bold]},
-      block: %Block{
-        title: "Rooms [#{length(state.rooms)}]",
-        borders: [:all],
-        border_type: :rounded,
-        border_style: pane_border_style(state.focus == :rooms)
-      }
-    }
-  end
-
-  defp render_center_pane(state, center_rect) do
-    status_line = status_banner_text(state)
-
-    if status_line do
-      [timeline_rect, notice_rect, composer_rect] =
-        Layout.split(center_rect, :vertical, [{:fill, 1}, {:length, 1}, {:length, 3}])
-
-      notice_widget = %Paragraph{
-        text: [Line.new([Span.new(" " <> status_line, style: %Style{fg: :yellow})])]
-      }
-
-      [
-        {render_timeline(state, timeline_rect), timeline_rect},
-        {notice_widget, notice_rect},
-        {render_composer(state), composer_rect}
-      ]
-    else
-      [timeline_rect, composer_rect] =
-        Layout.split(center_rect, :vertical, [{:fill, 1}, {:length, 3}])
-
-      [
-        {render_timeline(state, timeline_rect), timeline_rect},
-        {render_composer(state), composer_rect}
-      ]
-    end
-  end
-
-  defp status_banner_text(state) do
-    cond do
-      map_size(state.typing_users) > 0 ->
-        names = state.typing_users |> Map.values() |> Enum.map_join(", ", &"@#{&1.username}")
-        "#{names} typing..."
-
-      is_binary(state.notice) ->
-        state.notice
-
-      true ->
-        nil
-    end
-  end
-
-  defp render_timeline(state, rect) do
-    lines =
-      case state.messages do
-        [] ->
-          [
-            Line.new([
-              Span.new("No messages yet. Say hello or type /help!", style: %Style{fg: :dark_gray})
-            ])
-          ]
-
-        msgs ->
-          Enum.map(msgs, &format_message_line/1)
-      end
-
-    inner_width = max(rect.width - 2, 1)
-    inner_height = max(rect.height - 2, 1)
-    total_rows = Enum.reduce(lines, 0, fn line, acc -> acc + wrapped_rows(line, inner_width) end)
-    max_scroll = max(total_rows - inner_height, 0)
-    scroll_row = max(max_scroll - state.scroll_back, 0)
-
-    %Paragraph{
-      text: lines,
-      wrap: true,
-      scroll: {scroll_row, 0},
-      block: %Block{
-        title: current_room_label(state),
-        borders: [:all],
-        border_type: :rounded,
-        border_style: %Style{fg: :dark_gray}
-      }
-    }
-  end
-
-  defp render_composer(state) do
-    %TextInput{
-      state: state.input,
-      placeholder: "Message #{current_room_label(state)} or /help...",
-      placeholder_style: %Style{fg: :dark_gray},
-      cursor_style: %Style{modifiers: [:reversed]},
-      block: %Block{
-        title: "Composer",
-        borders: [:all],
-        border_type: :rounded,
-        border_style: pane_border_style(state.focus == :composer)
-      }
-    }
-  end
-
-  defp render_users_sidebar(state) do
-    items =
-      Enum.map(state.online_users, fn entry ->
-        badges = Enum.map_join(entry.transports, ",", &Atom.to_string/1)
-
-        Line.new([
-          Span.new("● ", style: %Style{fg: :green}),
-          Span.new(entry.username, style: %Style{fg: :white}),
-          Span.new(" [#{badges}]", style: %Style{fg: :dark_gray})
-        ])
-      end)
-
-    %TuiList{
-      items: items,
-      selected: state.selected_user_idx,
-      highlight_symbol: "▸ ",
-      highlight_style: %Style{fg: :black, bg: :green, modifiers: [:bold]},
-      block: %Block{
-        title: "Online [#{length(state.online_users)}]",
-        borders: [:all],
-        border_type: :rounded,
-        border_style: pane_border_style(state.focus == :users)
-      }
-    }
-  end
-
-  defp format_message_line(message) do
-    ts = Calendar.strftime(message.inserted_at, "%H:%M")
-    username = (message.user && message.user.username) || "unknown"
-    origin_tag = Atom.to_string(message.origin)
-    origin_color = if message.origin == :ssh, do: :green, else: :magenta
-
-    spans = [
-      Span.new("[#{ts}] ", style: %Style{fg: :dark_gray}),
-      Span.new("<#{username}", style: %Style{fg: :cyan, modifiers: [:bold]}),
-      Span.new("·#{origin_tag}", style: %Style{fg: origin_color}),
-      Span.new("> ", style: %Style{fg: :cyan, modifiers: [:bold]}),
-      Span.new(message.body, style: %Style{fg: :white})
-    ]
-
-    spans =
-      if message.edited_at do
-        spans ++ [Span.new(" (edited)", style: %Style{fg: :dark_gray})]
-      else
-        spans
-      end
-
-    Line.new(spans)
-  end
-
   defp latest_own_message(state) do
     state.messages
     |> Enum.reverse()
@@ -942,21 +834,6 @@ defmodule Freechat.TUI.ChatApp do
       [first] -> {first, ""}
       [first, rest] -> {first, String.trim(rest)}
     end
-  end
-
-  defp current_room_label(state) do
-    case Enum.find(state.rooms, &(&1.id == state.active_room_id)) do
-      nil -> "#freechat"
-      entry -> entry.label
-    end
-  end
-
-  defp pane_border_style(true), do: %Style{fg: :cyan, modifiers: [:bold]}
-  defp pane_border_style(false), do: %Style{fg: :dark_gray}
-
-  defp wrapped_rows(%Line{spans: spans}, inner_width) do
-    char_len = Enum.reduce(spans, 0, fn span, acc -> acc + String.length(span.content) end)
-    div(max(char_len - 1, 0), max(inner_width, 1)) + 1
   end
 
   defp append_unique_message(messages, message) do

@@ -20,6 +20,22 @@ const Hooks = {
         behavior: instant ? "auto" : "smooth"
       })
     }
+  },
+  GlobalShortcuts: {
+    mounted() {
+      this.onKeyDown = (event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+          event.preventDefault()
+          this.pushEvent("open_modal", {modal: "search"})
+        } else if (event.key === "Escape") {
+          this.pushEvent("close_overlays", {})
+        }
+      }
+      window.addEventListener("keydown", this.onKeyDown)
+    },
+    destroyed() {
+      window.removeEventListener("keydown", this.onKeyDown)
+    }
   }
 }
 
