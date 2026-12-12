@@ -1,0 +1,53 @@
+defmodule FreechatWeb.Router do
+  use FreechatWeb, :router
+
+  import FreechatWeb.UserAuth
+
+  pipeline :browser do
+    plug :accepts, ["html"]
+    plug :fetch_session
+    plug :fetch_live_flash
+    plug :put_root_layout, html: {FreechatWeb.Layouts, :root}
+    plug :protect_from_forgery
+    plug :put_secure_browser_headers
+    plug :fetch_current_scope
+  end
+
+  pipeline :api do
+    plug :accepts, ["json"]
+  end
+
+  scope "/", FreechatWeb do
+    pipe_through :api
+
+    get "/healthz", HealthController, :index
+  end
+
+  scope "/", FreechatWeb do
+    pipe_through [:browser, :redirect_if_user_is_authenticated]
+
+    live_session :redirect_if_authenticated,
+      on_mount: [{FreechatWeb.UserAuth, :redirect_if_authenticated}] do
+      live "/register", UserRegistrationLive, :new
+      live "/login", UserLoginLive, :new
+    end
+  end
+
+  scope "/", FreechatWeb do
+    pipe_through :browser
+
+    post "/login", UserSessionController, :create
+    delete "/logout", UserSessionController, :delete
+  end
+
+  scope "/", FreechatWeb do
+    pipe_through [:browser, :require_authenticated_user]
+
+    live_session :require_authenticated,
+      on_mount: [{FreechatWeb.UserAuth, :require_authenticated}] do
+      live "/", ChatLive, :index
+      live "/rooms/:room_id", ChatLive, :show
+      live "/settings", UserSettingsLive, :edit
+    end
+  end
+end

@@ -1,0 +1,38 @@
+defmodule FreechatWeb.UserAuthLiveTest do
+  use FreechatWeb.ConnCase, async: false
+
+  import Phoenix.LiveViewTest
+
+  alias Freechat.Accounts
+
+  test "renders registration page, registers user, and redirects authenticated users", %{
+    conn: conn
+  } do
+    {:ok, lv, html} = live(conn, ~p"/register")
+    assert html =~ "Join Freechat"
+
+    result =
+      lv
+      |> form("#registration_form",
+        user: %{username: "newuser", display_name: "New User", password: "supersecretpassword"}
+      )
+      |> render_submit()
+
+    assert result =~ "phx-trigger-action"
+    assert %Accounts.User{username: "newuser"} = Accounts.get_user_by_username("newuser")
+
+    # Authenticated users visiting /login or /register redirect to /
+    {:ok, user} = Accounts.register_user(%{username: "bob", password: "supersecretpassword"})
+    authed_conn = log_in_user(conn, user)
+
+    assert {:error, {:redirect, %{to: "/"}}} = live(authed_conn, ~p"/login")
+    assert {:error, {:redirect, %{to: "/"}}} = live(authed_conn, ~p"/register")
+  end
+
+  test "unauthenticated visitor is redirected to /login from / and /settings", %{conn: conn} do
+    assert {:error, {:redirect, %{to: "/login"}}} = live(conn, ~p"/settings")
+
+    resp_conn = get(conn, ~p"/")
+    assert redirected_to(resp_conn) == ~p"/login"
+  end
+end
