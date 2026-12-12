@@ -476,6 +476,9 @@ defmodule Freechat.TUI.ChatApp do
         rooms = Chat.list_sidebar_rooms(state.scope)
         {:noreply, %{state | messages: messages, rooms: rooms, scroll_back: 0, notice: nil}}
 
+      {:error, :rate_limited} ->
+        {:noreply, %{state | notice: "Rate limited: slow down a moment."}}
+
       {:error, reason} ->
         {:noreply, %{state | notice: "Failed to send message: #{inspect(reason)}"}}
     end

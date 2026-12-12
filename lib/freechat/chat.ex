@@ -7,6 +7,7 @@ defmodule Freechat.Chat do
   alias Freechat.Accounts.{Scope, User}
   alias Freechat.Chat.{Message, Queries, Room}
   alias Freechat.DB
+  alias Freechat.RateLimiter
 
   @pubsub Freechat.PubSub
 
@@ -248,24 +249,23 @@ defmodule Freechat.Chat do
   Sends a chat message from `:web` or `:ssh` and broadcasts real-time PubSub events.
   """
   @spec send_message(Scope.t(), binary(), String.t(), Message.origin()) ::
-          {:ok, Message.t()} | {:error, :not_found | :unauthorized | Ecto.Changeset.t()}
+          {:ok, Message.t()}
+          | {:error, :rate_limited | :not_found | :unauthorized | Ecto.Changeset.t()}
   def send_message(%Scope{user: %User{id: user_id}}, room_id, body, origin \\ :web)
       when origin in [:web, :ssh] do
-    case DB.write(Queries, :send_message, [user_id, room_id, body, origin]) do
-      {:ok, %Message{} = message, member_ids} ->
-        broadcast(room_topic(room_id), {:new_message, message})
+    with :ok <- RateLimiter.check_rate(:chat_message, user_id),
+         {:ok, %Message{} = message, member_ids} <-
+           DB.write(Queries, :send_message, [user_id, room_id, body, origin]) do
+      broadcast(room_topic(room_id), {:new_message, message})
 
-        Enum.each(member_ids, fn member_id ->
-          broadcast(
-            user_rooms_topic(member_id),
-            {:room_activity, room_id, message.inserted_at}
-          )
-        end)
+      Enum.each(member_ids, fn member_id ->
+        broadcast(
+          user_rooms_topic(member_id),
+          {:room_activity, room_id, message.inserted_at}
+        )
+      end)
 
-        {:ok, message}
-
-      error ->
-        error
+      {:ok, message}
     end
   end
 

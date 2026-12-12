@@ -20,6 +20,12 @@ config :freechat, :ssh,
 
 config :freechat, :bootstrap_default_rooms, false
 
+config :freechat, :rate_limits,
+  web_login: {10, 60_000},
+  web_register: {5, 60_000},
+  ssh_auth: {10, 60_000},
+  chat_message: {200, 10_000}
+
 config :freechat, FreechatWeb.Endpoint,
   http: [ip: {127, 0, 0, 1}, port: 4002],
   secret_key_base:

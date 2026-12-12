@@ -17,7 +17,8 @@ defmodule Freechat.Application do
           {DNSCluster, query: Application.get_env(:freechat, :dns_cluster_query) || :ignore},
           Freechat.Cluster.Connector,
           {Phoenix.PubSub, name: Freechat.PubSub},
-          FreechatWeb.Presence
+          FreechatWeb.Presence,
+          Freechat.RateLimiter
         ] ++
         bootstrap_children() ++
         [

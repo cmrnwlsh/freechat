@@ -4,6 +4,7 @@ defmodule Freechat.SSH.Authenticator do
   """
 
   alias Freechat.Accounts
+  alias Freechat.RateLimiter
 
   @doc """
   Verifies SSH username/password credentials against `Freechat.Accounts`.
@@ -13,7 +14,14 @@ defmodule Freechat.SSH.Authenticator do
       when is_list(user_chars) and is_list(pass_chars) do
     username = List.to_string(user_chars)
     password = List.to_string(pass_chars)
-    not is_nil(Accounts.get_user_by_username_and_password(username, password))
+    key = String.downcase(String.trim(username))
+
+    with :ok <- RateLimiter.check_rate(:ssh_auth, key),
+         %Accounts.User{} <- Accounts.get_user_by_username_and_password(username, password) do
+      true
+    else
+      _ -> false
+    end
   end
 
   def verify_password(_, _), do: false

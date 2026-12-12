@@ -20,6 +20,12 @@ config :freechat, :ssh,
   port: 2222,
   system_dir: nil
 
+config :freechat, :rate_limits,
+  web_login: {10, 60_000},
+  web_register: {5, 60_000},
+  ssh_auth: {10, 60_000},
+  chat_message: {25, 10_000}
+
 config :freechat, FreechatWeb.Endpoint,
   url: [host: "localhost"],
   adapter: Bandit.PhoenixAdapter,
