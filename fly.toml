@@ -1,0 +1,66 @@
+# fly.toml app configuration file for Freechat (single-machine SQLite + auto-suspend)
+# See https://fly.io/docs/reference/configuration/ for information about how to use this file.
+
+app = "freechat"
+primary_region = "iad"
+kill_signal = "SIGTERM"
+kill_timeout = "15s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PHX_HOST = "freechat.fly.dev"
+  PHX_SCHEME = "https"
+  PORT = "4000"
+  POOL_SIZE = "5"
+  FREECHAT_CLUSTER_MODE = "single"
+  DATABASE_PATH = "/var/lib/freechat/freechat.db"
+  SSH_ENABLED = "true"
+  SSH_PORT = "2222"
+  SSH_PUBLIC_PORT = "2222"
+  SSH_SYSTEM_DIR = "/var/lib/freechat/ssh"
+
+[mounts]
+  source = "freechat_data"
+  destination = "/var/lib/freechat"
+
+[http_service]
+  internal_port = 4000
+  force_https = true
+  auto_stop_machines = "suspend"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "connections"
+    hard_limit = 1000
+    soft_limit = 800
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "15s"
+    method = "GET"
+    path = "/healthz"
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2222
+  auto_stop_machines = "suspend"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [[services.ports]]
+    port = 2222
+
+  [services.concurrency]
+    type = "connections"
+    hard_limit = 100
+    soft_limit = 80
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
