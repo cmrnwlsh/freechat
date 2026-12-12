@@ -7,6 +7,7 @@ defmodule FreechatWeb.UserRegistrationLive do
 
   alias Freechat.Accounts
   alias Freechat.Accounts.User
+  alias Freechat.RateLimiter
 
   @impl true
   def mount(_params, _session, socket) do
@@ -17,6 +18,7 @@ defmodule FreechatWeb.UserRegistrationLive do
      |> assign(:page_title, "Create Account")
      |> assign(:trigger_submit, false)
      |> assign(:check_errors, false)
+     |> assign(:rate_limit_key, resolve_rate_limit_key(socket))
      |> assign_form(changeset)}
   end
 
@@ -103,6 +105,19 @@ defmodule FreechatWeb.UserRegistrationLive do
   end
 
   def handle_event("save", %{"user" => user_params}, socket) do
+    key = socket.assigns[:rate_limit_key] || "web"
+
+    case RateLimiter.check_rate(:web_register, key) do
+      :ok ->
+        do_register_user(socket, user_params)
+
+      {:error, :rate_limited} ->
+        {:noreply,
+         put_flash(socket, :error, "Too many registration attempts. Please try again shortly.")}
+    end
+  end
+
+  defp do_register_user(socket, user_params) do
     case Accounts.register_user(user_params) do
       {:ok, user} ->
         changeset =
@@ -121,6 +136,15 @@ defmodule FreechatWeb.UserRegistrationLive do
          socket
          |> assign(:check_errors, true)
          |> assign_form(changeset)}
+    end
+  end
+
+  defp resolve_rate_limit_key(socket) do
+    peer_data = if connected?(socket), do: get_connect_info(socket, :peer_data)
+
+    case peer_data do
+      %{address: ip} -> ip |> :inet.ntoa() |> to_string()
+      _ -> "web"
     end
   end
 

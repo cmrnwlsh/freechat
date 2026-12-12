@@ -30,6 +30,7 @@ defmodule Freechat.DataCase do
   Sets up the SQLite sandbox based on the test tags.
   """
   def setup_sandbox(tags) do
+    Freechat.RateLimiter.reset!()
     pid = Sandbox.start_owner!(Freechat.Repo, shared: not tags[:async])
     on_exit(fn -> Sandbox.stop_owner(pid) end)
   end

@@ -907,6 +907,10 @@ defmodule FreechatWeb.ChatLive do
            |> assign(:rooms, Chat.list_sidebar_rooms(scope))
            |> assign(:message_form, to_form(%{"body" => ""}, as: "message"))}
 
+        {:error, :rate_limited} ->
+          {:noreply,
+           put_flash(socket, :error, "You are sending messages too fast. Slow down a moment.")}
+
         {:error, _reason} ->
           {:noreply, put_flash(socket, :error, "Could not send message.")}
       end
