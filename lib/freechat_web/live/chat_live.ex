@@ -178,11 +178,10 @@ defmodule FreechatWeb.ChatLive do
                       </button>
                     </div>
                   </div>
-                  <div class="mt-0.5 text-sm text-zinc-200 whitespace-pre-wrap break-words">
-                    {FreechatWeb.MessageFormatter.format(message.body,
-                      current_username: @current_user.username
-                    )}
-                  </div>
+                  <div
+                    phx-no-format
+                    class="mt-0.5 text-sm text-zinc-200 whitespace-pre-wrap break-words"
+                  >{format_message_body(message, @current_user)}</div>
                 </div>
               </div>
             </div>
@@ -1424,6 +1423,10 @@ defmodule FreechatWeb.ChatLive do
     |> String.first()
     |> Kernel.||("?")
     |> String.upcase()
+  end
+
+  defp format_message_body(message, current_user) do
+    FreechatWeb.MessageFormatter.format(message.body, current_username: current_user.username)
   end
 
   defp format_changeset_errors(changeset) do
