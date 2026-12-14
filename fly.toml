@@ -18,7 +18,7 @@ kill_timeout = "15s"
   DATABASE_PATH = "/var/lib/freechat/freechat.db"
   SSH_ENABLED = "true"
   SSH_PORT = "2222"
-  SSH_PUBLIC_PORT = "2222"
+  SSH_PUBLIC_PORT = "22"
   SSH_SYSTEM_DIR = "/var/lib/freechat/ssh"
 
 [mounts]
@@ -54,7 +54,7 @@ kill_timeout = "15s"
   processes = ["app"]
 
   [[services.ports]]
-    port = 2222
+    port = 22
 
   [services.concurrency]
     type = "connections"

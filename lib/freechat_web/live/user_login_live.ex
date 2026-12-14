@@ -5,19 +5,17 @@ defmodule FreechatWeb.UserLoginLive do
 
   use FreechatWeb, :live_view
 
+  alias FreechatWeb.SSHCommand
+
   @impl true
   def mount(_params, _session, socket) do
     username = Phoenix.Flash.get(socket.assigns.flash, :username)
     form = to_form(%{"username" => username}, as: "user")
-    ssh_cfg = Application.get_env(:freechat, :ssh, [])
-    ssh_port = Keyword.get(ssh_cfg, :public_port) || Keyword.get(ssh_cfg, :port, 2222)
-    ssh_host = FreechatWeb.Endpoint.config(:url)[:host] || "localhost"
 
     {:ok,
      socket
      |> assign(:page_title, "Sign In")
-     |> assign(:ssh_port, ssh_port)
-     |> assign(:ssh_host, ssh_host)
+     |> assign(:ssh_command, SSHCommand.format("<username>"))
      |> assign(:form, form), temporary_assigns: [form: form]}
   end
 
@@ -69,8 +67,8 @@ defmodule FreechatWeb.UserLoginLive do
               <.icon name="hero-command-line-mini" class="size-4 text-emerald-400" />
               Prefer your terminal?
             </p>
-            <p class="font-mono text-emerald-300">
-              ssh &lt;username&gt;@{@ssh_host} -p {@ssh_port}
+            <p class="font-mono text-emerald-300 select-all">
+              {@ssh_command}
             </p>
           </div>
         </div>

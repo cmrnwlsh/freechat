@@ -49,11 +49,17 @@ defmodule FreechatWeb.UserSettingsLiveTest do
 
   test "renders the configured public SSH port", %{conn: conn} do
     prev = Application.get_env(:freechat, :ssh)
-    Application.put_env(:freechat, :ssh, Keyword.put(prev, :public_port, 22))
     on_exit(fn -> Application.put_env(:freechat, :ssh, prev) end)
 
+    Application.put_env(:freechat, :ssh, Keyword.put(prev, :public_port, 22))
     {:ok, _lv, html} = live(conn, ~p"/settings")
-    assert html =~ "ssh alice@localhost -p 22"
+    assert html =~ "ssh alice@localhost"
+    refute html =~ "ssh alice@localhost -p 22"
+    refute html =~ "-p 22"
+
+    Application.put_env(:freechat, :ssh, Keyword.put(prev, :public_port, 2202))
+    {:ok, _lv, html} = live(conn, ~p"/settings")
+    assert html =~ "ssh alice@localhost -p 2202"
   end
 
   test "rejects invalid SSH keys and validates password updates", %{conn: conn, user: user} do
