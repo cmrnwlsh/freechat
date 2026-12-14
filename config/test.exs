@@ -22,8 +22,11 @@ config :freechat, :bootstrap_default_rooms, false
 
 config :freechat, :rate_limits,
   web_login: {10, 60_000},
+  web_login_ip: {30, 60_000},
   web_register: {5, 60_000},
   ssh_auth: {10, 60_000},
+  ssh_auth_ip: {20, 60_000},
+  ssh_auth_global: {60, 60_000},
   chat_message: {200, 10_000}
 
 config :freechat, FreechatWeb.Endpoint,

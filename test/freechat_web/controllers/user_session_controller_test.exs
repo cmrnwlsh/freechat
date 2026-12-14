@@ -42,4 +42,16 @@ defmodule FreechatWeb.UserSessionControllerTest do
     assert redirected_to(conn) == ~p"/login"
     assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "Invalid username or password"
   end
+
+  test "sets strict Content-Security-Policy and Referrer-Policy headers on browser routes", %{
+    conn: conn
+  } do
+    resp_conn = get(conn, ~p"/login")
+    [csp] = get_resp_header(resp_conn, "content-security-policy")
+    [referrer] = get_resp_header(resp_conn, "referrer-policy")
+
+    assert csp =~ "script-src 'self'"
+    assert csp =~ "frame-ancestors 'none'"
+    assert referrer == "strict-origin-when-cross-origin"
+  end
 end

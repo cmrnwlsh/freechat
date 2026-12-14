@@ -3,6 +3,14 @@ defmodule FreechatWeb.Router do
 
   import FreechatWeb.UserAuth
 
+  @secure_browser_headers %{
+    "content-security-policy" =>
+      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; " <>
+        "script-src 'self'; connect-src 'self' ws: wss:; frame-src 'self'; " <>
+        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    "referrer-policy" => "strict-origin-when-cross-origin"
+  }
+
   pipeline :browser do
     plug :accepts, ["html"]
     plug :fetch_session
@@ -10,7 +18,7 @@ defmodule FreechatWeb.Router do
     plug :fetch_live_flash
     plug :put_root_layout, html: {FreechatWeb.Layouts, :root}
     plug :protect_from_forgery
-    plug :put_secure_browser_headers
+    plug :put_secure_browser_headers, @secure_browser_headers
     plug :fetch_current_scope
   end
 

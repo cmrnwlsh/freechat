@@ -17,6 +17,7 @@ defmodule Freechat.Accounts.User do
           display_name: String.t() | nil,
           password: String.t() | nil,
           hashed_password: String.t() | nil,
+          ssh_password_enabled: boolean(),
           inserted_at: DateTime.t() | nil,
           updated_at: DateTime.t() | nil
         }
@@ -26,6 +27,7 @@ defmodule Freechat.Accounts.User do
     field :display_name, :string
     field :password, :string, virtual: true, redact: true
     field :hashed_password, :string, redact: true
+    field :ssh_password_enabled, :boolean, default: true
 
     has_many :ssh_keys, Freechat.Accounts.UserSSHKey
 
@@ -73,6 +75,16 @@ defmodule Freechat.Accounts.User do
     user
     |> cast(attrs, [:password])
     |> validate_password(opts)
+  end
+
+  @doc """
+  A user changeset for updating SSH authentication preferences.
+  """
+  @spec ssh_settings_changeset(t(), map()) :: Ecto.Changeset.t()
+  def ssh_settings_changeset(user, attrs) do
+    user
+    |> cast(attrs, [:ssh_password_enabled])
+    |> validate_required([:ssh_password_enabled])
   end
 
   @doc """

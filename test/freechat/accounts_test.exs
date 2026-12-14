@@ -137,5 +137,30 @@ defmodule Freechat.AccountsTest do
       assert {:ok, _deleted} = Accounts.delete_user_ssh_key(alice_scope, ed_key.id)
       refute Accounts.authenticate_ssh_public_key("alice", ed_pub)
     end
+
+    test "supports key-only SSH mode and auto-re-enables password auth when last key is deleted" do
+      {:ok, alice} = Accounts.register_user(%{username: "alice", password: "supersecretpassword"})
+      alice_scope = Scope.for_user(alice)
+      assert alice.ssh_password_enabled
+
+      assert {:error, :requires_ssh_key} =
+               Accounts.update_ssh_password_enabled(alice_scope, false)
+
+      {_ed_pub, ed_raw} = generate_ed25519_openssh()
+
+      assert {:ok, key} =
+               Accounts.create_user_ssh_key(alice_scope, %{title: "Laptop", public_key: ed_raw})
+
+      assert {:ok, updated} = Accounts.update_ssh_password_enabled(alice_scope, false)
+      refute updated.ssh_password_enabled
+
+      assert is_nil(Accounts.authenticate_ssh_password("alice", "supersecretpassword"))
+      assert %User{} = Accounts.get_user_by_username_and_password("alice", "supersecretpassword")
+
+      assert {:ok, _} = Accounts.delete_user_ssh_key(alice_scope, key.id)
+      reloaded = Accounts.get_user!(alice.id)
+      assert reloaded.ssh_password_enabled
+      assert %User{} = Accounts.authenticate_ssh_password("alice", "supersecretpassword")
+    end
   end
 end

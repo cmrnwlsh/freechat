@@ -4,6 +4,7 @@ defmodule FreechatWeb.UserSettingsLiveTest do
   import Phoenix.LiveViewTest
 
   alias Freechat.Accounts
+  alias Freechat.Accounts.Scope
 
   defp generate_ed25519_openssh do
     {:ECPrivateKey, _, _priv, params, pub_bytes, _} =
@@ -36,7 +37,7 @@ defmodule FreechatWeb.UserSettingsLiveTest do
     assert html =~ "MacBook Pro"
     assert html =~ "SHA256:"
 
-    [key] = Accounts.list_user_ssh_keys(Freechat.Accounts.Scope.for_user(user))
+    [key] = Accounts.list_user_ssh_keys(Scope.for_user(user))
 
     html =
       lv
@@ -44,7 +45,7 @@ defmodule FreechatWeb.UserSettingsLiveTest do
       |> render_click()
 
     refute html =~ "MacBook Pro"
-    assert Accounts.list_user_ssh_keys(Freechat.Accounts.Scope.for_user(user)) == []
+    assert Accounts.list_user_ssh_keys(Scope.for_user(user)) == []
   end
 
   test "renders the configured public SSH port", %{conn: conn} do
@@ -92,5 +93,33 @@ defmodule FreechatWeb.UserSettingsLiveTest do
 
     assert updated_html =~ "phx-trigger-action"
     assert Accounts.get_user_by_username_and_password(user.username, "brandnewpassword123")
+  end
+
+  test "toggles SSH password login off with a key and re-enables on last key deletion", %{
+    conn: conn,
+    user: user
+  } do
+    {:ok, lv, html} = live(conn, ~p"/settings")
+    assert html =~ "Enabled"
+    assert has_element?(lv, "#toggle-ssh-password-btn[disabled]")
+
+    openssh_pub = generate_ed25519_openssh()
+
+    lv
+    |> form("#ssh_key_form", ssh_key: %{title: "Key One", public_key: openssh_pub})
+    |> render_submit()
+
+    refute has_element?(lv, "#toggle-ssh-password-btn[disabled]")
+
+    html = lv |> element("#toggle-ssh-password-btn") |> render_click()
+    assert html =~ "Key-only (password disabled)"
+    refute Accounts.get_user!(user.id).ssh_password_enabled
+
+    [key] = Accounts.list_user_ssh_keys(Scope.for_user(user))
+
+    html = lv |> element("#ssh-key-#{key.id} button", "Delete") |> render_click()
+    assert html =~ "Password authentication was re-enabled"
+    assert Accounts.get_user!(user.id).ssh_password_enabled
+    assert has_element?(lv, "#toggle-ssh-password-btn[disabled]")
   end
 end

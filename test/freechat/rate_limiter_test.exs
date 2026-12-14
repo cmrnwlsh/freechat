@@ -120,4 +120,136 @@ defmodule Freechat.RateLimiterTest do
 
     assert render(reg_lv) =~ "Too many registration attempts"
   end
+
+  test "verify_password/4 enforces max_auth_tries, per-IP, and global SSH rate limits" do
+    prev_ssh = Application.get_env(:freechat, :ssh, [])
+    on_exit(fn -> Application.put_env(:freechat, :ssh, prev_ssh) end)
+
+    _alice = create_user!("ssh_ip_alice")
+    _bob = create_user!("ssh_ip_bob")
+
+    # 1. Per-connection max_auth_tries disconnects once exhausted
+    Application.put_env(:freechat, :ssh, Keyword.put(prev_ssh, :max_auth_tries, 2))
+    peer = {{198, 51, 100, 10}, 55_000}
+
+    assert {false, 1} ==
+             Authenticator.verify_password(~c"ssh_ip_alice", ~c"bad1", peer, :undefined)
+
+    assert :disconnect == Authenticator.verify_password(~c"ssh_ip_alice", ~c"bad2", peer, 1)
+
+    assert :disconnect ==
+             Authenticator.verify_password(~c"ssh_ip_alice", ~c"supersecretpassword", peer, 2)
+
+    # 2. When rate_limit_by_ip is false, peer IP limits are ignored
+    RateLimiter.reset!()
+    put_rate_limit(:ssh_auth_ip, {2, 60_000})
+
+    Application.put_env(
+      :freechat,
+      :ssh,
+      prev_ssh |> Keyword.put(:rate_limit_by_ip, false) |> Keyword.put(:max_auth_tries, 3)
+    )
+
+    assert {true, 0} ==
+             Authenticator.verify_password(
+               ~c"ssh_ip_alice",
+               ~c"supersecretpassword",
+               peer,
+               :undefined
+             )
+
+    assert {true, 0} ==
+             Authenticator.verify_password(
+               ~c"ssh_ip_bob",
+               ~c"supersecretpassword",
+               peer,
+               :undefined
+             )
+
+    assert {true, 0} ==
+             Authenticator.verify_password(
+               ~c"ssh_ip_alice",
+               ~c"supersecretpassword",
+               peer,
+               :undefined
+             )
+
+    # 3. When rate_limit_by_ip is true, username spraying from one IP disconnects while other IPs work
+    RateLimiter.reset!()
+    Application.put_env(:freechat, :ssh, Keyword.put(prev_ssh, :rate_limit_by_ip, true))
+
+    assert {false, 1} ==
+             Authenticator.verify_password(~c"spray_u1", ~c"wrong", peer, :undefined)
+
+    assert {false, 1} ==
+             Authenticator.verify_password(~c"spray_u2", ~c"wrong", peer, :undefined)
+
+    assert :disconnect ==
+             Authenticator.verify_password(
+               ~c"ssh_ip_alice",
+               ~c"supersecretpassword",
+               peer,
+               :undefined
+             )
+
+    other_peer = {{198, 51, 100, 11}, 55_001}
+
+    assert {true, 0} ==
+             Authenticator.verify_password(
+               ~c"ssh_ip_alice",
+               ~c"supersecretpassword",
+               other_peer,
+               :undefined
+             )
+
+    # 4. Global SSH auth budget disconnects across distinct IPs and usernames
+    RateLimiter.reset!()
+    put_rate_limit(:ssh_auth_global, {1, 60_000})
+
+    assert {false, 1} ==
+             Authenticator.verify_password(~c"spray_u3", ~c"wrong", peer, :undefined)
+
+    assert :disconnect ==
+             Authenticator.verify_password(
+               ~c"ssh_ip_bob",
+               ~c"supersecretpassword",
+               other_peer,
+               :undefined
+             )
+  end
+
+  test "POST /login enforces rate limits across _action query params and per-IP spraying", %{
+    conn: conn
+  } do
+    put_rate_limit(:web_login, {1, 60_000})
+    user = create_user!("action_victim")
+
+    conn1 =
+      post(conn, ~p"/login?_action=registered",
+        user: %{username: user.username, password: "wrong"}
+      )
+
+    assert Phoenix.Flash.get(conn1.assigns.flash, :error) =~ "Invalid username or password"
+
+    conn2 =
+      post(build_conn(), ~p"/login?_action=password_updated",
+        user: %{username: user.username, password: "supersecretpassword"}
+      )
+
+    assert Phoenix.Flash.get(conn2.assigns.flash, :error) =~ "Too many login attempts"
+
+    RateLimiter.reset!()
+    put_rate_limit(:web_login, {100, 60_000})
+    put_rate_limit(:web_login_ip, {2, 60_000})
+
+    _ = post(build_conn(), ~p"/login", user: %{username: "u1", password: "wrong"})
+    _ = post(build_conn(), ~p"/login", user: %{username: "u2", password: "wrong"})
+
+    blocked =
+      post(build_conn(), ~p"/login",
+        user: %{username: user.username, password: "supersecretpassword"}
+      )
+
+    assert Phoenix.Flash.get(blocked.assigns.flash, :error) =~ "Too many login attempts"
+  end
 end

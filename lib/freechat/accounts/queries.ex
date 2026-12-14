@@ -100,10 +100,66 @@ defmodule Freechat.Accounts.Queries do
   @spec delete_user_ssh_key(binary(), binary()) ::
           {:ok, UserSSHKey.t()} | {:error, :not_found}
   def delete_user_ssh_key(user_id, key_id) do
-    case Repo.get_by(UserSSHKey, id: key_id, user_id: user_id) do
-      nil -> {:error, :not_found}
-      key -> Repo.delete(key)
+    Repo.transaction(fn ->
+      case Repo.get_by(UserSSHKey, id: key_id, user_id: user_id) do
+        nil ->
+          Repo.rollback(:not_found)
+
+        key ->
+          {:ok, deleted} = Repo.delete(key)
+          ensure_ssh_password_fallback(user_id)
+          deleted
+      end
+    end)
+  end
+
+  @spec update_ssh_password_enabled(binary(), boolean()) ::
+          {:ok, User.t()} | {:error, :not_found | :requires_ssh_key | Ecto.Changeset.t()}
+  def update_ssh_password_enabled(user_id, enabled?) when is_boolean(enabled?) do
+    Repo.transaction(fn ->
+      case Repo.get(User, user_id) do
+        nil ->
+          Repo.rollback(:not_found)
+
+        %User{} = user ->
+          do_update_ssh_password_enabled(user, enabled?)
+      end
+    end)
+  end
+
+  defp do_update_ssh_password_enabled(user, false) do
+    if ssh_key_count(user.id) == 0 do
+      Repo.rollback(:requires_ssh_key)
+    else
+      apply_ssh_password_setting(user, false)
     end
+  end
+
+  defp do_update_ssh_password_enabled(user, true) do
+    apply_ssh_password_setting(user, true)
+  end
+
+  defp apply_ssh_password_setting(user, enabled?) do
+    case user
+         |> User.ssh_settings_changeset(%{ssh_password_enabled: enabled?})
+         |> Repo.update() do
+      {:ok, updated_user} -> updated_user
+      {:error, changeset} -> Repo.rollback(changeset)
+    end
+  end
+
+  defp ensure_ssh_password_fallback(user_id) do
+    if ssh_key_count(user_id) == 0 do
+      from(u in User, where: u.id == ^user_id and u.ssh_password_enabled == false)
+      |> Repo.update_all(set: [ssh_password_enabled: true])
+    end
+
+    :ok
+  end
+
+  defp ssh_key_count(user_id) do
+    from(k in UserSSHKey, where: k.user_id == ^user_id)
+    |> Repo.aggregate(:count, :id)
   end
 
   @spec find_ssh_key_for_user(String.t(), String.t()) :: UserSSHKey.t() | nil

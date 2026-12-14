@@ -36,7 +36,18 @@ defmodule Freechat.SSH.Supervisor do
       mod: Freechat.TUI.ChatApp,
       port: Keyword.get(ssh_cfg, :port, 2222),
       key_cb: {Freechat.SSH.KeyCallback, []},
-      pwdfun: &Freechat.SSH.Authenticator.verify_password/2
+      pwdfun: &Freechat.SSH.Authenticator.verify_password/4,
+      auth_methods: ~c"publickey,password",
+      tcpip_tunnel_in: false,
+      tcpip_tunnel_out: false,
+      parallel_login: false,
+      max_sessions: Keyword.get(ssh_cfg, :max_sessions, 100),
+      max_channels: Keyword.get(ssh_cfg, :max_channels, 4),
+      hello_timeout: Keyword.get(ssh_cfg, :hello_timeout_ms, 10_000),
+      negotiation_timeout: Keyword.get(ssh_cfg, :negotiation_timeout_ms, 30_000),
+      max_initial_idle_time: Keyword.get(ssh_cfg, :max_initial_idle_time_ms, 30_000),
+      idle_time: Keyword.get(ssh_cfg, :idle_time_ms, 60_000),
+      failfun: &Freechat.SSH.Authenticator.log_auth_failure/3
     ]
 
     case Keyword.get(ssh_cfg, :system_dir) do

@@ -44,6 +44,24 @@ defmodule Freechat.Accounts do
   def get_user_by_username_and_password(_, _), do: nil
 
   @doc """
+  Authenticates a user for SSH password login, returning `nil` if the user
+  has disabled SSH password authentication (key-only mode).
+  """
+  @spec authenticate_ssh_password(String.t(), String.t()) :: User.t() | nil
+  def authenticate_ssh_password(username, password)
+      when is_binary(username) and is_binary(password) do
+    case get_user_by_username(username) do
+      %User{ssh_password_enabled: false} ->
+        nil
+
+      user ->
+        if User.valid_password?(user, password), do: user, else: nil
+    end
+  end
+
+  def authenticate_ssh_password(_, _), do: nil
+
+  @doc """
   Returns an `%Ecto.Changeset{}` for tracking user registration changes.
   """
   @spec change_user_registration(User.t(), map()) :: Ecto.Changeset.t()
@@ -135,6 +153,17 @@ defmodule Freechat.Accounts do
           {:ok, UserSSHKey.t()} | {:error, :not_found}
   def delete_user_ssh_key(%Scope{user: %User{id: user_id}}, key_id) when is_binary(key_id) do
     DB.write(Queries, :delete_user_ssh_key, [user_id, key_id])
+  end
+
+  @doc """
+  Enables or disables SSH password authentication for the scoped user.
+  Requires at least one registered SSH public key to disable password login.
+  """
+  @spec update_ssh_password_enabled(Scope.t(), boolean()) ::
+          {:ok, User.t()} | {:error, :not_found | :requires_ssh_key | Ecto.Changeset.t()}
+  def update_ssh_password_enabled(%Scope{user: %User{id: user_id}}, enabled?)
+      when is_boolean(enabled?) do
+    DB.write(Queries, :update_ssh_password_enabled, [user_id, enabled?])
   end
 
   @doc """
