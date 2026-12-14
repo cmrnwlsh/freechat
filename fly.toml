@@ -19,6 +19,7 @@ kill_timeout = "15s"
   SSH_ENABLED = "true"
   SSH_PORT = "2222"
   SSH_PUBLIC_PORT = "22"
+  SSH_IPV6_ONLY = "true"
   SSH_SYSTEM_DIR = "/var/lib/freechat/ssh"
 
 [mounts]

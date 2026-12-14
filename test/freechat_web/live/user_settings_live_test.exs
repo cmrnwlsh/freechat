@@ -57,6 +57,16 @@ defmodule FreechatWeb.UserSettingsLiveTest do
     refute html =~ "ssh alice@localhost -p 22"
     refute html =~ "-p 22"
 
+    Application.put_env(
+      :freechat,
+      :ssh,
+      prev |> Keyword.put(:public_port, 22) |> Keyword.put(:ipv6_only, true)
+    )
+
+    {:ok, _lv, html} = live(conn, ~p"/settings")
+    assert html =~ "ssh -6 alice@localhost"
+    refute html =~ "-p 22"
+
     Application.put_env(:freechat, :ssh, Keyword.put(prev, :public_port, 2202))
     {:ok, _lv, html} = live(conn, ~p"/settings")
     assert html =~ "ssh alice@localhost -p 2202"

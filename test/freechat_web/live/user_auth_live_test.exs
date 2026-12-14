@@ -47,5 +47,15 @@ defmodule FreechatWeb.UserAuthLiveTest do
     {:ok, _lv, html} = live(conn, ~p"/login")
     assert html =~ "ssh &lt;username&gt;@localhost"
     refute html =~ "-p 22"
+
+    Application.put_env(
+      :freechat,
+      :ssh,
+      prev |> Keyword.put(:public_port, 22) |> Keyword.put(:ipv6_only, true)
+    )
+
+    {:ok, _lv, html} = live(conn, ~p"/login")
+    assert html =~ "ssh -6 &lt;username&gt;@localhost"
+    refute html =~ "-p 22"
   end
 end

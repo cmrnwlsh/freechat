@@ -87,7 +87,7 @@ defmodule FreechatWeb.ChatLive do
     <div
       id="chat-workspace"
       phx-hook="GlobalShortcuts"
-      class="h-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden"
+      class="fixed inset-0 flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden overscroll-none"
     >
       <Layouts.flash_group flash={@flash} />
 
@@ -106,13 +106,13 @@ defmodule FreechatWeb.ChatLive do
           mobile_open={@mobile_drawer == :nav}
         />
 
-        <section class="flex-1 flex flex-col min-w-0 bg-zinc-950">
+        <section class="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden bg-zinc-950">
           <.room_header active_room={@active_room} active_entry={@active_entry} />
 
           <div
             id="messages-scroll-container"
             phx-hook="ChatScroll"
-            class="flex-1 overflow-y-auto px-4 sm:px-6 py-4 space-y-4 chat-scroll"
+            class="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 sm:px-6 py-4 space-y-4 chat-scroll"
           >
             <div :if={@has_more_messages} class="flex justify-center pb-2">
               <.button
@@ -189,7 +189,7 @@ defmodule FreechatWeb.ChatLive do
 
           <footer
             :if={@active_room}
-            class="border-t border-zinc-800/90 bg-zinc-900/40 px-6 py-3 space-y-2"
+            class="shrink-0 border-t border-zinc-800/90 bg-zinc-900/40 px-3 sm:px-6 pt-3 pb-safe space-y-2"
           >
             <div
               :if={map_size(@typing_users) > 0}
@@ -225,7 +225,7 @@ defmodule FreechatWeb.ChatLive do
                   id={@edit_form[:body].id}
                   value={@edit_form[:body].value}
                   autocomplete="off"
-                  class="flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  class="flex-1 min-w-0 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
                 />
                 <.button type="submit">Save</.button>
               </.form>
@@ -236,7 +236,7 @@ defmodule FreechatWeb.ChatLive do
               id="message-form"
               phx-submit="send_message"
               phx-change="typing"
-              class="flex items-center gap-3"
+              class="flex items-center gap-2 sm:gap-3"
             >
               <input
                 type="text"
@@ -247,9 +247,9 @@ defmodule FreechatWeb.ChatLive do
                 autocomplete="off"
                 autofocus
                 phx-debounce="250"
-                class="flex-1 rounded-xl border border-zinc-700/80 bg-zinc-900 px-4 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                class="flex-1 min-w-0 rounded-xl border border-zinc-700/80 bg-zinc-900 px-4 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
               />
-              <.button type="submit" phx-disable-with="Sending...">
+              <.button type="submit" phx-disable-with="Sending..." class="shrink-0">
                 <.icon name="hero-paper-airplane-mini" class="size-4" />
                 <span>Send</span>
               </.button>

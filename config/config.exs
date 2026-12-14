@@ -19,6 +19,7 @@ config :freechat, :ssh,
   enabled: true,
   port: 2222,
   public_port: 2222,
+  ipv6_only: false,
   system_dir: nil
 
 config :freechat, :trust_proxy_headers, false

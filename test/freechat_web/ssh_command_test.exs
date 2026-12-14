@@ -3,7 +3,7 @@ defmodule FreechatWeb.SSHCommandTest do
 
   alias FreechatWeb.SSHCommand
 
-  describe "format/3" do
+  describe "format/4" do
     test "omits -p when port is 22" do
       assert SSHCommand.format("alice", "freechat.fly.dev", 22) == "ssh alice@freechat.fly.dev"
 
@@ -14,6 +14,17 @@ defmodule FreechatWeb.SSHCommandTest do
     test "includes -p when port is not 22" do
       assert SSHCommand.format("alice", "localhost", 2222) == "ssh alice@localhost -p 2222"
       assert SSHCommand.format("alice", "localhost", 2202) == "ssh alice@localhost -p 2202"
+    end
+
+    test "prepends -6 when ipv6_only: true" do
+      assert SSHCommand.format("alice", "freechat.fly.dev", 22, ipv6_only: true) ==
+               "ssh -6 alice@freechat.fly.dev"
+
+      assert SSHCommand.format("<username>", "freechat.fly.dev", 22, ipv6_only: true) ==
+               "ssh -6 <username>@freechat.fly.dev"
+
+      assert SSHCommand.format("alice", "freechat.fly.dev", 2222, ipv6_only: true) ==
+               "ssh -6 alice@freechat.fly.dev -p 2222"
     end
   end
 
@@ -30,6 +41,24 @@ defmodule FreechatWeb.SSHCommandTest do
 
       Application.put_env(:freechat, :ssh, Keyword.put(prev, :public_port, 2202))
       assert SSHCommand.format("alice") == "ssh alice@localhost -p 2202"
+    end
+
+    test "prepends -6 when :ipv6_only is true", %{prev: prev} do
+      Application.put_env(
+        :freechat,
+        :ssh,
+        prev |> Keyword.put(:public_port, 22) |> Keyword.put(:ipv6_only, true)
+      )
+
+      assert SSHCommand.format("alice") == "ssh -6 alice@localhost"
+
+      Application.put_env(
+        :freechat,
+        :ssh,
+        prev |> Keyword.put(:public_port, 2222) |> Keyword.put(:ipv6_only, true)
+      )
+
+      assert SSHCommand.format("alice") == "ssh -6 alice@localhost -p 2222"
     end
 
     test "falls back to :port when :public_port is nil", %{prev: prev} do
