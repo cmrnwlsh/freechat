@@ -58,4 +58,58 @@ defmodule FreechatWeb.UserAuthLiveTest do
     assert html =~ "ssh -6 &lt;username&gt;@localhost"
     refute html =~ "-p 22"
   end
+
+  test "registration respects :enabled and :invite_code configuration", %{conn: conn} do
+    prev_reg = Application.get_env(:freechat, :registration)
+    on_exit(fn -> Application.put_env(:freechat, :registration, prev_reg) end)
+
+    # 1. Closed registration renders closed notice and rejects save
+    Application.put_env(:freechat, :registration, enabled: false, invite_code: nil)
+    {:ok, closed_lv, closed_html} = live(conn, ~p"/register")
+    assert closed_html =~ "Registration is currently closed"
+    refute has_element?(closed_lv, "#registration_form")
+
+    # Even if form was mounted before closing, server-side save blocks registration
+    Application.put_env(:freechat, :registration, enabled: true, invite_code: nil)
+    {:ok, open_lv, _html} = live(conn, ~p"/register")
+    Application.put_env(:freechat, :registration, enabled: false, invite_code: nil)
+
+    blocked_html =
+      open_lv
+      |> form("#registration_form",
+        user: %{username: "lateuser", password: "supersecretpassword"}
+      )
+      |> render_submit()
+
+    assert blocked_html =~ "Registration is currently closed"
+    assert is_nil(Accounts.get_user_by_username("lateuser"))
+
+    # 2. Invite code gate rejects missing/invalid codes and allows valid invite code
+    Application.put_env(:freechat, :registration, enabled: true, invite_code: "secret-code")
+    {:ok, invite_lv, invite_html} = live(build_conn(), ~p"/register")
+    assert invite_html =~ "Invite Code"
+    assert has_element?(invite_lv, "#invite_code")
+
+    bad_html =
+      invite_lv
+      |> form("#registration_form",
+        user: %{username: "inviteduser", password: "supersecretpassword"},
+        invite_code: "wrong-code"
+      )
+      |> render_submit()
+
+    assert bad_html =~ "Invalid invite code."
+    assert is_nil(Accounts.get_user_by_username("inviteduser"))
+
+    ok_html =
+      invite_lv
+      |> form("#registration_form",
+        user: %{username: "inviteduser", password: "supersecretpassword"},
+        invite_code: "secret-code"
+      )
+      |> render_submit()
+
+    assert ok_html =~ "phx-trigger-action"
+    assert %Accounts.User{username: "inviteduser"} = Accounts.get_user_by_username("inviteduser")
+  end
 end

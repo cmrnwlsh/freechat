@@ -7,20 +7,21 @@ defmodule FreechatWeb.UserSessionController do
 
   alias Freechat.Accounts
   alias Freechat.RateLimiter
+  alias FreechatWeb.ClientIP
   alias FreechatWeb.UserAuth
 
   def create(conn, %{"_action" => "registered"} = params) do
-    create_session(conn, params, "Account created! Welcome to Freechat.", rate_limit?: false)
+    create_session(conn, params, "Account created! Welcome to Freechat.")
   end
 
   def create(conn, %{"_action" => "password_updated"} = params) do
     conn
     |> put_session(:user_return_to, ~p"/settings")
-    |> create_session(params, "Password updated successfully.", rate_limit?: false)
+    |> create_session(params, "Password updated successfully.")
   end
 
   def create(conn, params) do
-    create_session(conn, params, "Welcome back!", rate_limit?: true)
+    create_session(conn, params, "Welcome back!")
   end
 
   def delete(conn, _params) do
@@ -29,12 +30,14 @@ defmodule FreechatWeb.UserSessionController do
     |> UserAuth.log_out_user()
   end
 
-  defp create_session(conn, %{"user" => user_params}, info, opts) do
+  defp create_session(conn, %{"user" => user_params}, info) do
     username = Map.get(user_params, "username", "")
     password = Map.get(user_params, "password", "")
-    limit_key = {FreechatWeb.ClientIP.from_conn(conn), String.downcase(String.trim(username))}
+    client_ip = ClientIP.from_conn(conn)
+    user_key = {client_ip, String.downcase(String.trim(username))}
 
-    with :ok <- maybe_check_login_rate(Keyword.get(opts, :rate_limit?, true), limit_key),
+    with :ok <- RateLimiter.check_rate(:web_login_ip, client_ip),
+         :ok <- RateLimiter.check_rate(:web_login, user_key),
          user when not is_nil(user) <-
            Accounts.get_user_by_username_and_password(username, password) do
       conn
@@ -54,7 +57,4 @@ defmodule FreechatWeb.UserSessionController do
         |> redirect(to: ~p"/login")
     end
   end
-
-  defp maybe_check_login_rate(true, key), do: RateLimiter.check_rate(:web_login, key)
-  defp maybe_check_login_rate(false, _key), do: :ok
 end

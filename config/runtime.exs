@@ -49,6 +49,16 @@ if config_env() != :test do
 
   config :freechat, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
 
+  on_fly? = not is_nil(System.get_env("FLY_APP_NAME"))
+
+  parse_pos_int = fn env_var, default ->
+    case System.get_env(env_var) do
+      nil -> default
+      "" -> default
+      val -> max(String.to_integer(val), 1)
+    end
+  end
+
   ssh_enabled =
     case System.get_env("SSH_ENABLED") do
       "false" -> false
@@ -79,14 +89,52 @@ if config_env() != :test do
       _ -> false
     end
 
+  ssh_rate_limit_by_ip =
+    case System.get_env("SSH_RATE_LIMIT_BY_IP") do
+      "true" -> true
+      "1" -> true
+      "false" -> false
+      "0" -> false
+      _ -> not on_fly?
+    end
+
   config :freechat, :ssh,
     enabled: ssh_enabled,
     port: ssh_port,
     public_port: ssh_public_port,
     ipv6_only: ssh_ipv6_only,
+    rate_limit_by_ip: ssh_rate_limit_by_ip,
+    max_sessions: parse_pos_int.("SSH_MAX_SESSIONS", 100),
+    max_channels: parse_pos_int.("SSH_MAX_CHANNELS", 4),
+    max_auth_tries: parse_pos_int.("SSH_MAX_AUTH_TRIES", 3),
+    hello_timeout_ms: parse_pos_int.("SSH_HELLO_TIMEOUT_MS", 10_000),
+    negotiation_timeout_ms: parse_pos_int.("SSH_NEGOTIATION_TIMEOUT_MS", 30_000),
+    max_initial_idle_time_ms: parse_pos_int.("SSH_MAX_INITIAL_IDLE_TIME_MS", 30_000),
+    idle_time_ms: parse_pos_int.("SSH_IDLE_TIME_MS", 60_000),
     system_dir: ssh_system_dir
 
-  on_fly? = not is_nil(System.get_env("FLY_APP_NAME"))
+  allow_registration =
+    case System.get_env("ALLOW_REGISTRATION") do
+      "false" -> false
+      "0" -> false
+      _ -> true
+    end
+
+  invite_code =
+    case System.get_env("INVITE_CODE") do
+      nil ->
+        nil
+
+      raw ->
+        case String.trim(raw) do
+          "" -> nil
+          trimmed -> trimmed
+        end
+    end
+
+  config :freechat, :registration,
+    enabled: allow_registration,
+    invite_code: invite_code
 
   trust_proxy_headers =
     case System.get_env("TRUST_PROXY_HEADERS") do

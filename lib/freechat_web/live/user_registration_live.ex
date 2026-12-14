@@ -8,17 +8,25 @@ defmodule FreechatWeb.UserRegistrationLive do
   alias Freechat.Accounts
   alias Freechat.Accounts.User
   alias Freechat.RateLimiter
+  alias FreechatWeb.ClientIP
 
   @impl true
   def mount(_params, session, socket) do
+    reg_cfg = Application.get_env(:freechat, :registration, [])
+    registration_enabled = Keyword.get(reg_cfg, :enabled, true)
+    invite_required = not is_nil(configured_invite_code(reg_cfg))
     changeset = Accounts.change_user_registration(%User{})
 
     {:ok,
      socket
      |> assign(:page_title, "Create Account")
+     |> assign(:registration_enabled, registration_enabled)
+     |> assign(:invite_required, invite_required)
+     |> assign(:invite_code, "")
+     |> assign(:invite_error, nil)
      |> assign(:trigger_submit, false)
      |> assign(:check_errors, false)
-     |> assign(:rate_limit_key, FreechatWeb.ClientIP.from_live(socket, session))
+     |> assign(:rate_limit_key, ClientIP.from_live(socket, session))
      |> assign_form(changeset)}
   end
 
@@ -42,7 +50,24 @@ defmodule FreechatWeb.UserRegistrationLive do
             </p>
           </div>
 
+          <div
+            :if={!@registration_enabled}
+            id="registration-closed-notice"
+            class="rounded-xl border border-amber-500/30 bg-amber-950/30 p-5 text-center space-y-3"
+          >
+            <p class="text-sm font-medium text-amber-200">
+              Registration is currently closed on this server.
+            </p>
+            <p class="text-xs text-zinc-400">
+              Already have an account?
+              <.link navigate={~p"/login"} class="font-semibold text-indigo-400 hover:text-indigo-300">
+                Sign in instead
+              </.link>
+            </p>
+          </div>
+
           <.form
+            :if={@registration_enabled}
             for={@form}
             id="registration_form"
             phx-submit="save"
@@ -84,6 +109,19 @@ defmodule FreechatWeb.UserRegistrationLive do
               required
             />
 
+            <.input
+              :if={@invite_required}
+              name="invite_code"
+              id="invite_code"
+              type="password"
+              label="Invite Code"
+              value={@invite_code}
+              placeholder="Enter server invite code"
+              autocomplete="off"
+              errors={List.wrap(@invite_error)}
+              required
+            />
+
             <.button type="submit" phx-disable-with="Creating account..." class="w-full">
               Create account
             </.button>
@@ -95,25 +133,59 @@ defmodule FreechatWeb.UserRegistrationLive do
   end
 
   @impl true
-  def handle_event("validate", %{"user" => user_params}, socket) do
+  def handle_event("validate", %{"user" => user_params} = params, socket) do
     changeset =
       %User{}
       |> Accounts.change_user_registration(user_params)
       |> Map.put(:action, :validate)
 
-    {:noreply, assign_form(socket, changeset)}
+    invite_code = Map.get(params, "invite_code", socket.assigns.invite_code)
+
+    {:noreply,
+     socket
+     |> assign(:invite_code, invite_code)
+     |> assign(:invite_error, nil)
+     |> assign_form(changeset)}
   end
 
-  def handle_event("save", %{"user" => user_params}, socket) do
+  def handle_event("save", %{"user" => user_params} = params, socket) do
+    reg_cfg = Application.get_env(:freechat, :registration, [])
+
+    if Keyword.get(reg_cfg, :enabled, true) do
+      save_if_allowed(socket, user_params, params, reg_cfg)
+    else
+      {:noreply,
+       socket
+       |> assign(:registration_enabled, false)
+       |> put_flash(:error, "Registration is currently closed.")}
+    end
+  end
+
+  defp save_if_allowed(socket, user_params, params, reg_cfg) do
     key = socket.assigns[:rate_limit_key] || "web"
+    provided_code = Map.get(params, "invite_code", "")
+    expected_code = configured_invite_code(reg_cfg)
 
-    case RateLimiter.check_rate(:web_register, key) do
-      :ok ->
-        do_register_user(socket, user_params)
-
+    with :ok <- RateLimiter.check_rate(:web_register, key),
+         :ok <- verify_invite_code(expected_code, provided_code) do
+      do_register_user(socket, user_params)
+    else
       {:error, :rate_limited} ->
         {:noreply,
          put_flash(socket, :error, "Too many registration attempts. Please try again shortly.")}
+
+      {:error, :invalid_invite} ->
+        changeset =
+          %User{}
+          |> Accounts.change_user_registration(user_params)
+          |> Map.put(:action, :validate)
+
+        {:noreply,
+         socket
+         |> assign(:invite_code, provided_code)
+         |> assign(:invite_error, "Invalid invite code.")
+         |> assign(:check_errors, true)
+         |> assign_form(changeset)}
     end
   end
 
@@ -138,6 +210,32 @@ defmodule FreechatWeb.UserRegistrationLive do
          |> assign_form(changeset)}
     end
   end
+
+  defp configured_invite_code(reg_cfg) do
+    case Keyword.get(reg_cfg, :invite_code) do
+      code when is_binary(code) ->
+        case String.trim(code) do
+          "" -> nil
+          trimmed -> trimmed
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp verify_invite_code(nil, _provided), do: :ok
+
+  defp verify_invite_code(expected, provided)
+       when is_binary(expected) and is_binary(provided) do
+    if Plug.Crypto.secure_compare(expected, String.trim(provided)) do
+      :ok
+    else
+      {:error, :invalid_invite}
+    end
+  end
+
+  defp verify_invite_code(_, _), do: {:error, :invalid_invite}
 
   defp assign_form(socket, %Ecto.Changeset{} = changeset) do
     form = to_form(changeset, as: "user")

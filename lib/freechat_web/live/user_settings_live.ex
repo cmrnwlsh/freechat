@@ -155,6 +155,44 @@ defmodule FreechatWeb.UserSettingsLive do
               Add SSH Key
             </.button>
           </.form>
+
+          <div class="border-t border-zinc-800 pt-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div class="space-y-1">
+              <div class="flex items-center gap-2">
+                <h3 class="text-sm font-semibold text-zinc-200">SSH Password Authentication</h3>
+                <span class={[
+                  "rounded-full px-2 py-0.5 text-[11px] font-semibold",
+                  @current_user.ssh_password_enabled &&
+                    "bg-amber-500/15 text-amber-300 border border-amber-500/30",
+                  !@current_user.ssh_password_enabled &&
+                    "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                ]}>
+                  {if @current_user.ssh_password_enabled,
+                    do: "Enabled",
+                    else: "Key-only (password disabled)"}
+                </span>
+              </div>
+              <p class="text-xs text-zinc-400">
+                Disable SSH password login to require an OpenSSH public key when connecting over SSH.
+                <span :if={@current_user.ssh_password_enabled and @ssh_keys == []}>
+                  Add at least one SSH public key first so you cannot lock yourself out.
+                </span>
+              </p>
+            </div>
+
+            <.button
+              type="button"
+              id="toggle-ssh-password-btn"
+              variant={if(@current_user.ssh_password_enabled, do: "secondary", else: "primary")}
+              phx-click="toggle_ssh_password_auth"
+              disabled={@current_user.ssh_password_enabled and @ssh_keys == []}
+              class="shrink-0"
+            >
+              {if @current_user.ssh_password_enabled,
+                do: "Disable Password SSH",
+                else: "Enable Password SSH"}
+            </.button>
+          </div>
         </section>
 
         <section class="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6 space-y-5">
@@ -234,16 +272,60 @@ defmodule FreechatWeb.UserSettingsLive do
 
   def handle_event("delete_ssh_key", %{"id" => key_id}, socket) do
     scope = socket.assigns.current_scope
+    prev_user = socket.assigns.current_user
 
     case Accounts.delete_user_ssh_key(scope, key_id) do
       {:ok, _} ->
+        updated_user = Accounts.get_user(prev_user.id) || prev_user
+
+        msg =
+          if not prev_user.ssh_password_enabled and updated_user.ssh_password_enabled do
+            "SSH key deleted. Password authentication was re-enabled because no SSH keys remain."
+          else
+            "SSH key deleted."
+          end
+
         {:noreply,
          socket
-         |> put_flash(:info, "SSH key deleted.")
+         |> put_flash(:info, msg)
+         |> assign(:current_user, updated_user)
+         |> assign(:current_scope, %{scope | user: updated_user})
          |> assign(:ssh_keys, Accounts.list_user_ssh_keys(scope))}
 
       {:error, :not_found} ->
         {:noreply, put_flash(socket, :error, "SSH key not found.")}
+    end
+  end
+
+  def handle_event("toggle_ssh_password_auth", _params, socket) do
+    scope = socket.assigns.current_scope
+    user = socket.assigns.current_user
+
+    case Accounts.update_ssh_password_enabled(scope, not user.ssh_password_enabled) do
+      {:ok, updated_user} ->
+        msg =
+          if updated_user.ssh_password_enabled do
+            "SSH password login enabled."
+          else
+            "SSH password login disabled (key-only mode)."
+          end
+
+        {:noreply,
+         socket
+         |> put_flash(:info, msg)
+         |> assign(:current_user, updated_user)
+         |> assign(:current_scope, %{scope | user: updated_user})}
+
+      {:error, :requires_ssh_key} ->
+        {:noreply,
+         put_flash(
+           socket,
+           :error,
+           "Add at least one SSH public key before disabling SSH password login."
+         )}
+
+      {:error, _} ->
+        {:noreply, put_flash(socket, :error, "Could not update SSH authentication setting.")}
     end
   end
 

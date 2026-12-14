@@ -84,6 +84,7 @@ For multi-region/multi-node local-read replicas using LiteFS, see [`litefs.yml`]
 ## Development & Release Workflow
 
 - `main`: production/release branch (updated via reviewed PRs from `dev`). Pushes and version tags (`v*`) trigger `.github/workflows/release.yml` to build and publish images to GHCR (`ghcr.io/<owner>/<repo>`). Pushes to `main` additionally deploy the same image to the single-machine, auto-suspending demo at https://freechat.fly.dev (see [`fly.toml`](fly.toml)): SQLite and the SSH host keys live on one 1GB Fly volume. SSH is served on port 22 over Fly's free IPv6 address only, so connect with `ssh -6 <username>@freechat.fly.dev` if your client picks the IPv4 address first.
+- **Hardening options**: Per-account key-only SSH mode can be toggled in `/settings` once a public key is added. Public deployments can gate signups via `ALLOW_REGISTRATION=false` or `INVITE_CODE=<secret>` and tune OTP `:ssh` limits with `SSH_MAX_SESSIONS`, `SSH_MAX_AUTH_TRIES`, and `SSH_RATE_LIMIT_BY_IP` (defaults to `false` on Fly's TCP proxy and `true` elsewhere).
 - `dev`: long-running integration branch; create feature branches off `dev`.
 - CI (`.github/workflows/ci.yml`) runs `mix format --check-formatted`, `mix compile --warnings-as-errors`, `mix credo --strict`, and `mix test` (including OTP 28 `:peer` cluster integration tests) on pushes and PRs to `dev` and `main`.
 

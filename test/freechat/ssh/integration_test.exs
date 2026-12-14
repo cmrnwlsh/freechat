@@ -5,8 +5,7 @@ defmodule Freechat.SSH.IntegrationTest do
   alias Freechat.Accounts
   alias Freechat.Accounts.Scope
   alias Freechat.Chat
-  alias Freechat.SSH.{Authenticator, KeyCallback}
-  alias Freechat.TUI.ChatApp
+  alias Freechat.SSH.Supervisor, as: SSHSupervisor
 
   defp generate_ed25519_keypair(dir) do
     priv_path = Path.join(dir, "id_ed25519")
@@ -33,15 +32,12 @@ defmodule Freechat.SSH.IntegrationTest do
     File.mkdir_p!(sys_dir)
     _ = Daemon.ensure_host_key!(sys_dir)
 
-    {:ok, daemon_pid} =
-      Daemon.start_link(
-        name: nil,
-        port: 0,
-        mod: ChatApp,
-        system_dir: sys_dir,
-        key_cb: {KeyCallback, []},
-        pwdfun: &Authenticator.verify_password/2
-      )
+    daemon_opts =
+      [port: 0, system_dir: sys_dir]
+      |> SSHSupervisor.daemon_opts()
+      |> Keyword.put(:name, nil)
+
+    {:ok, daemon_pid} = Daemon.start_link(daemon_opts)
 
     {:ok, daemon_ref} = Daemon.daemon_ref(daemon_pid)
     {:ok, info} = :ssh.daemon_info(daemon_ref)
@@ -168,5 +164,38 @@ defmodule Freechat.SSH.IntegrationTest do
                ],
                5_000
              )
+
+    # 4. Key-only mode rejects valid password while keeping public-key login working
+    {:ok, _} = Accounts.update_ssh_password_enabled(Scope.for_user(alice), false)
+
+    assert {:error, _} =
+             :ssh.connect(
+               ~c"127.0.0.1",
+               port,
+               [
+                 {:user, ~c"alice"},
+                 {:password, ~c"supersecretpassword"},
+                 {:auth_methods, ~c"password"},
+                 {:silently_accept_hosts, true},
+                 {:user_interaction, false}
+               ],
+               5_000
+             )
+
+    {:ok, key_only_conn} =
+      :ssh.connect(
+        ~c"127.0.0.1",
+        port,
+        [
+          {:user, ~c"alice"},
+          {:auth_methods, ~c"publickey"},
+          {:user_dir, String.to_charlist(client_dir)},
+          {:silently_accept_hosts, true},
+          {:user_interaction, false}
+        ],
+        5_000
+      )
+
+    :ssh.close(key_only_conn)
   end
 end

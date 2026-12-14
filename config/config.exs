@@ -20,15 +20,30 @@ config :freechat, :ssh,
   port: 2222,
   public_port: 2222,
   ipv6_only: false,
+  rate_limit_by_ip: false,
+  max_sessions: 100,
+  max_channels: 4,
+  max_auth_tries: 3,
+  hello_timeout_ms: 10_000,
+  negotiation_timeout_ms: 30_000,
+  max_initial_idle_time_ms: 30_000,
+  idle_time_ms: 60_000,
   system_dir: nil
+
+config :freechat, :registration,
+  enabled: true,
+  invite_code: nil
 
 config :freechat, :trust_proxy_headers, false
 config :freechat, :fly_proxy, false
 
 config :freechat, :rate_limits,
   web_login: {10, 60_000},
+  web_login_ip: {30, 60_000},
   web_register: {5, 60_000},
   ssh_auth: {10, 60_000},
+  ssh_auth_ip: {20, 60_000},
+  ssh_auth_global: {60, 60_000},
   chat_message: {25, 10_000}
 
 config :freechat, FreechatWeb.Endpoint,
