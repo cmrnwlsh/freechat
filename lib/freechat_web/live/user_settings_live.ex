@@ -8,14 +8,12 @@ defmodule FreechatWeb.UserSettingsLive do
 
   alias Freechat.Accounts
   alias Freechat.Accounts.UserSSHKey
+  alias FreechatWeb.SSHCommand
 
   @impl true
   def mount(_params, _session, socket) do
     scope = socket.assigns.current_scope
     user = scope.user
-    ssh_cfg = Application.get_env(:freechat, :ssh, [])
-    ssh_port = Keyword.get(ssh_cfg, :public_port) || Keyword.get(ssh_cfg, :port, 2222)
-    host = FreechatWeb.Endpoint.config(:url)[:host] || "localhost"
 
     password_form =
       user
@@ -31,8 +29,7 @@ defmodule FreechatWeb.UserSettingsLive do
      socket
      |> assign(:page_title, "Settings")
      |> assign(:current_user, user)
-     |> assign(:ssh_host, host)
-     |> assign(:ssh_port, ssh_port)
+     |> assign(:ssh_command, SSHCommand.format(user.username))
      |> assign(:ssh_keys, Accounts.list_user_ssh_keys(scope))
      |> assign(:ssh_key_form, ssh_key_form)
      |> assign(:password_form, password_form)
@@ -77,7 +74,7 @@ defmodule FreechatWeb.UserSettingsLive do
             Connect directly from any terminal with your SSH public key or password fallback:
           </p>
           <div class="rounded-xl border border-emerald-500/20 bg-zinc-950/90 px-4 py-3 font-mono text-sm text-emerald-300 select-all">
-            ssh {@current_user.username}@{@ssh_host} -p {@ssh_port}
+            {@ssh_command}
           </div>
         </section>
 

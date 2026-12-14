@@ -72,10 +72,18 @@ if config_env() != :test do
       value -> String.to_integer(value)
     end
 
+  ssh_ipv6_only =
+    case System.get_env("SSH_IPV6_ONLY") do
+      "true" -> true
+      "1" -> true
+      _ -> false
+    end
+
   config :freechat, :ssh,
     enabled: ssh_enabled,
     port: ssh_port,
     public_port: ssh_public_port,
+    ipv6_only: ssh_ipv6_only,
     system_dir: ssh_system_dir
 
   on_fly? = not is_nil(System.get_env("FLY_APP_NAME"))

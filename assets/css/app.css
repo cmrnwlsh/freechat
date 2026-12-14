@@ -25,3 +25,7 @@
   background-color: rgba(113, 113, 122, 0.35);
   border-radius: 9999px;
 }
+
+.pb-safe {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}

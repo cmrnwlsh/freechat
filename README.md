@@ -83,7 +83,7 @@ For multi-region/multi-node local-read replicas using LiteFS, see [`litefs.yml`]
 
 ## Development & Release Workflow
 
-- `main`: production/release branch (updated via reviewed PRs from `dev`). Pushes and version tags (`v*`) trigger `.github/workflows/release.yml` to build and publish images to GHCR (`ghcr.io/<owner>/<repo>`). Pushes to `main` additionally deploy the same image to the single-machine, auto-suspending demo at https://freechat.fly.dev (see [`fly.toml`](fly.toml)): SQLite and the SSH host keys live on one 1GB Fly volume. SSH is served on Fly's free IPv6 address only, so connect with `ssh -6 <username>@freechat.fly.dev -p 2222` if your client picks the IPv4 address first.
+- `main`: production/release branch (updated via reviewed PRs from `dev`). Pushes and version tags (`v*`) trigger `.github/workflows/release.yml` to build and publish images to GHCR (`ghcr.io/<owner>/<repo>`). Pushes to `main` additionally deploy the same image to the single-machine, auto-suspending demo at https://freechat.fly.dev (see [`fly.toml`](fly.toml)): SQLite and the SSH host keys live on one 1GB Fly volume. SSH is served on port 22 over Fly's free IPv6 address only, so connect with `ssh -6 <username>@freechat.fly.dev` if your client picks the IPv4 address first.
 - `dev`: long-running integration branch; create feature branches off `dev`.
 - CI (`.github/workflows/ci.yml`) runs `mix format --check-formatted`, `mix compile --warnings-as-errors`, `mix credo --strict`, and `mix test` (including OTP 28 `:peer` cluster integration tests) on pushes and PRs to `dev` and `main`.
 

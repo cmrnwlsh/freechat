@@ -182,4 +182,25 @@ defmodule FreechatWeb.ChatLiveTest do
     lv |> element("#mobile-drawer-backdrop") |> render_click()
     refute has_element?(lv, "#mobile-drawer-backdrop")
   end
+
+  test "pins chat workspace and composer footer to the mobile viewport", %{conn: conn} do
+    Chat.ensure_default_rooms!()
+    alice = create_user!("alice")
+
+    {:ok, lv, html} =
+      conn
+      |> log_in_user(alice)
+      |> live(~p"/")
+
+    assert has_element?(lv, "#chat-workspace.fixed.inset-0")
+    refute html =~ "h-screen"
+
+    assert has_element?(
+             lv,
+             "#messages-scroll-container.min-h-0.overflow-y-auto.overscroll-contain"
+           )
+
+    assert has_element?(lv, "footer.shrink-0.pb-safe")
+    assert has_element?(lv, "#message-form input.min-w-0")
+  end
 end

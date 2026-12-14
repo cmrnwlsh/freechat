@@ -35,4 +35,27 @@ defmodule FreechatWeb.UserAuthLiveTest do
     resp_conn = get(conn, ~p"/")
     assert redirected_to(resp_conn) == ~p"/login"
   end
+
+  test "login page renders SSH quickstart and omits -p 22 when public port is 22", %{conn: conn} do
+    prev = Application.get_env(:freechat, :ssh)
+    on_exit(fn -> Application.put_env(:freechat, :ssh, prev) end)
+
+    {:ok, _lv, html} = live(conn, ~p"/login")
+    assert html =~ "ssh &lt;username&gt;@localhost -p 2222"
+
+    Application.put_env(:freechat, :ssh, Keyword.put(prev, :public_port, 22))
+    {:ok, _lv, html} = live(conn, ~p"/login")
+    assert html =~ "ssh &lt;username&gt;@localhost"
+    refute html =~ "-p 22"
+
+    Application.put_env(
+      :freechat,
+      :ssh,
+      prev |> Keyword.put(:public_port, 22) |> Keyword.put(:ipv6_only, true)
+    )
+
+    {:ok, _lv, html} = live(conn, ~p"/login")
+    assert html =~ "ssh -6 &lt;username&gt;@localhost"
+    refute html =~ "-p 22"
+  end
 end
