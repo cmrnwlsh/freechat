@@ -9,8 +9,12 @@ defmodule FreechatWeb.Endpoint do
   ]
 
   socket "/live", Phoenix.LiveView.Socket,
-    websocket: [connect_info: [:peer_data, :x_headers, session: @session_options]],
-    longpoll: [connect_info: [:peer_data, :x_headers, session: @session_options]]
+    websocket: [connect_info: [:peer_data, :x_headers, :user_agent, session: @session_options]],
+    longpoll: [connect_info: [:peer_data, :x_headers, :user_agent, session: @session_options]]
+
+  if Application.compile_env(:freechat, :sql_sandbox) do
+    plug Phoenix.Ecto.SQL.Sandbox
+  end
 
   plug Plug.Static,
     at: "/",

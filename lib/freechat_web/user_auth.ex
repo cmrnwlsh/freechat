@@ -114,9 +114,28 @@ defmodule FreechatWeb.UserAuth do
   end
 
   @doc """
-  LiveView `on_mount` hooks for `:mount_current_scope`, `:require_authenticated`,
-  and `:redirect_if_authenticated`.
+  LiveView `on_mount` hooks for `:allow_ecto_sandbox`, `:mount_current_scope`,
+  `:require_authenticated`, and `:redirect_if_authenticated`.
   """
+  if Application.compile_env(:freechat, :sql_sandbox) do
+    def on_mount(:allow_ecto_sandbox, _params, _session, socket) do
+      metadata =
+        if Phoenix.LiveView.connected?(socket) do
+          Phoenix.LiveView.get_connect_info(socket, :user_agent)
+        end
+
+      if is_binary(metadata) do
+        Phoenix.Ecto.SQL.Sandbox.allow(metadata, Ecto.Adapters.SQL.Sandbox)
+      end
+
+      {:cont, socket}
+    end
+  else
+    def on_mount(:allow_ecto_sandbox, _params, _session, socket) do
+      {:cont, socket}
+    end
+  end
+
   def on_mount(:mount_current_scope, _params, session, socket) do
     {:cont, mount_current_scope(socket, session)}
   end

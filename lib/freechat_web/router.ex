@@ -48,7 +48,10 @@ defmodule FreechatWeb.Router do
     pipe_through [:browser, :redirect_if_user_is_authenticated]
 
     live_session :redirect_if_authenticated,
-      on_mount: [{FreechatWeb.UserAuth, :redirect_if_authenticated}] do
+      on_mount: [
+        {FreechatWeb.UserAuth, :allow_ecto_sandbox},
+        {FreechatWeb.UserAuth, :redirect_if_authenticated}
+      ] do
       live "/register", UserRegistrationLive, :new
       live "/login", UserLoginLive, :new
     end
@@ -65,7 +68,10 @@ defmodule FreechatWeb.Router do
     pipe_through [:browser, :require_authenticated_user]
 
     live_session :require_authenticated,
-      on_mount: [{FreechatWeb.UserAuth, :require_authenticated}] do
+      on_mount: [
+        {FreechatWeb.UserAuth, :allow_ecto_sandbox},
+        {FreechatWeb.UserAuth, :require_authenticated}
+      ] do
       live "/", ChatLive, :index
       live "/rooms/:room_id", ChatLive, :show
       live "/settings", UserSettingsLive, :edit

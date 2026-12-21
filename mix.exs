@@ -25,7 +25,8 @@ defmodule Freechat.MixProject do
   def cli do
     [
       preferred_envs: [
-        precommit: :test
+        precommit: :test,
+        "test.browser": :test
       ]
     ]
   end
@@ -60,6 +61,8 @@ defmodule Freechat.MixProject do
       {:bandit, "~> 1.6"},
       {:bcrypt_elixir, "~> 3.2"},
       {:ex_ratatui, "~> 0.21"},
+      {:rustler, "~> 0.36", runtime: false},
+      {:wallaby, "~> 0.30", runtime: false, only: :test},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
     ]
   end
@@ -70,6 +73,12 @@ defmodule Freechat.MixProject do
       "ecto.setup": ["ecto.create", "ecto.migrate", "run priv/repo/seeds.exs"],
       "ecto.reset": ["ecto.drop", "ecto.setup"],
       test: ["ecto.create --quiet", "ecto.migrate --quiet", "test"],
+      "test.browser": [
+        "assets.build",
+        "ecto.create --quiet",
+        "ecto.migrate --quiet",
+        "test --only browser"
+      ],
       "assets.setup": ["tailwind.install --if-missing", "esbuild.install --if-missing"],
       "assets.build": ["compile", "tailwind freechat", "esbuild freechat"],
       "assets.deploy": [
