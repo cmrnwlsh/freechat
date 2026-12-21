@@ -5,7 +5,7 @@ defmodule FreechatWeb.Router do
 
   @secure_browser_headers %{
     "content-security-policy" =>
-      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; " <>
+      "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; " <>
         "script-src 'self'; connect-src 'self' ws: wss:; frame-src 'self'; " <>
         "frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
     "referrer-policy" => "strict-origin-when-cross-origin"
@@ -26,10 +26,22 @@ defmodule FreechatWeb.Router do
     plug :accepts, ["json"]
   end
 
+  pipeline :authenticated_media do
+    plug :fetch_session
+    plug :fetch_current_scope
+    plug :require_authenticated_media
+  end
+
   scope "/", FreechatWeb do
     pipe_through :api
 
     get "/healthz", HealthController, :index
+  end
+
+  scope "/", FreechatWeb do
+    pipe_through :authenticated_media
+
+    get "/attachments/:id", AttachmentController, :show
   end
 
   scope "/", FreechatWeb do

@@ -10,6 +10,7 @@ defmodule Freechat.SSH.Authenticator do
   alias Freechat.RateLimiter
 
   @default_max_auth_tries 3
+  @max_subject_bytes 64
 
   @doc """
   Verifies SSH username/password credentials against `Freechat.Accounts`,
@@ -86,16 +87,27 @@ defmodule Freechat.SSH.Authenticator do
          max_tries,
          ssh_cfg
        ) do
-    username = List.to_string(user_chars)
-    password = List.to_string(pass_chars)
-    key = String.downcase(String.trim(username))
+    with {:ok, username} <- decode_ssh_chars(user_chars),
+         {:ok, password} <- decode_ssh_chars(pass_chars) do
+      key = username |> String.trim() |> String.downcase()
 
-    with :ok <- RateLimiter.check_rate(:ssh_auth_global, :global),
-         :ok <- check_ip_rate(peer_address, ssh_cfg),
-         :ok <- RateLimiter.check_rate(:ssh_auth, key) do
-      authenticate_user(username, password, attempts, max_tries)
+      checks =
+        [{:ssh_auth, rate_limit_subject(key)}] ++
+          ip_rate_checks(peer_address, ssh_cfg) ++
+          [{:ssh_auth_global, :global}]
+
+      case RateLimiter.check_rates(checks) do
+        :ok -> authenticate_user(username, password, attempts, max_tries)
+        {:error, :rate_limited} -> :disconnect
+      end
     else
-      {:error, :rate_limited} -> :disconnect
+      :error ->
+        _ =
+          RateLimiter.check_rates(
+            ip_rate_checks(peer_address, ssh_cfg) ++ [{:ssh_auth_global, :global}]
+          )
+
+        :disconnect
     end
   end
 
@@ -110,29 +122,53 @@ defmodule Freechat.SSH.Authenticator do
     end
   end
 
-  defp check_ip_rate(nil, _ssh_cfg), do: :ok
+  defp ip_rate_checks(nil, _ssh_cfg), do: []
 
-  defp check_ip_rate(peer_address, ssh_cfg) do
+  defp ip_rate_checks(peer_address, ssh_cfg) do
     if Keyword.get(ssh_cfg, :rate_limit_by_ip, false) do
-      RateLimiter.check_rate(:ssh_auth_ip, format_peer_ip(peer_address))
+      [{:ssh_auth_ip, format_peer_ip(peer_address)}]
     else
-      :ok
+      []
     end
+  end
+
+  defp decode_ssh_chars(input) when is_list(input) or is_binary(input) do
+    case :unicode.characters_to_binary(input) do
+      bin when is_binary(bin) ->
+        if String.valid?(bin), do: {:ok, bin}, else: :error
+
+      _ ->
+        :error
+    end
+  rescue
+    ArgumentError -> :error
+  end
+
+  defp decode_ssh_chars(_), do: :error
+
+  defp rate_limit_subject(key) when byte_size(key) <= @max_subject_bytes, do: key
+
+  defp rate_limit_subject(key) do
+    ":sha256:" <> Base.encode16(:crypto.hash(:sha256, key), case: :lower)
   end
 
   defp normalize_attempts(n) when is_integer(n) and n >= 0, do: n
   defp normalize_attempts(_), do: 0
 
-  defp sanitize_username(user) when is_list(user) do
-    user |> to_string() |> sanitize_username()
-  rescue
-    _ -> "invalid"
+  defp sanitize_username(user) when is_list(user) or is_binary(user) do
+    case decode_ssh_chars(user) do
+      {:ok, bin} -> sanitize_valid_username(bin)
+      :error -> "invalid"
+    end
   end
 
-  defp sanitize_username(user) when is_binary(user) do
+  defp sanitize_username(_), do: "unknown"
+
+  defp sanitize_valid_username(user) do
     user
     |> String.trim()
-    |> String.replace(~r/[\r\n\t\s]+/, "_")
+    |> String.replace(~r/[\r\n\t\s]+/u, "_")
+    |> strip_control_chars()
     |> String.slice(0, 40)
     |> case do
       "" -> "unknown"
@@ -140,5 +176,10 @@ defmodule Freechat.SSH.Authenticator do
     end
   end
 
-  defp sanitize_username(_), do: "unknown"
+  defp strip_control_chars(str) do
+    for <<cp::utf8 <- str>>,
+        cp > 0x1F and (cp < 0x7F or cp > 0x9F),
+        into: "",
+        do: <<cp::utf8>>
+  end
 end

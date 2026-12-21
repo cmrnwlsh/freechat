@@ -51,7 +51,9 @@ jobs:
         run: mix deps.get
 
       - name: Check formatting
-        run: mix format --check-formatted
+        run: |
+          mix format --check-formatted
+          mix format --check-formatted "e2e/**/*.exs"
 
       - name: Compile with warnings as errors
         run: mix compile --warnings-as-errors
@@ -61,3 +63,6 @@ jobs:
 
       - name: Run tests
         run: mix test
+
+      - name: Run E2E tests
+        run: mix test e2e/*_e2e.exs

@@ -133,22 +133,37 @@ defmodule FreechatWeb.UserRegistrationLive do
   end
 
   @impl true
-  def handle_event("validate", %{"user" => user_params} = params, socket) do
-    changeset =
-      %User{}
-      |> Accounts.change_user_registration(user_params)
-      |> Map.put(:action, :validate)
+  def handle_event("validate", %{"user" => user_params} = params, socket)
+      when is_map(user_params) do
+    if valid_utf8_params?(user_params) do
+      changeset =
+        %User{}
+        |> Accounts.change_user_registration(user_params)
+        |> Map.put(:action, :validate)
 
-    invite_code = Map.get(params, "invite_code", socket.assigns.invite_code)
+      invite_code = safe_utf8_string(Map.get(params, "invite_code"), socket.assigns.invite_code)
 
-    {:noreply,
-     socket
-     |> assign(:invite_code, invite_code)
-     |> assign(:invite_error, nil)
-     |> assign_form(changeset)}
+      {:noreply,
+       socket
+       |> assign(:invite_code, invite_code)
+       |> assign(:invite_error, nil)
+       |> assign_form(changeset)}
+    else
+      {:noreply, socket}
+    end
   end
 
-  def handle_event("save", %{"user" => user_params} = params, socket) do
+  def handle_event("save", %{"user" => user_params} = params, socket) when is_map(user_params) do
+    if valid_utf8_params?(user_params) do
+      do_save_registration(socket, user_params, params)
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event(_event, _params, socket), do: {:noreply, socket}
+
+  defp do_save_registration(socket, user_params, params) do
     reg_cfg = Application.get_env(:freechat, :registration, [])
 
     if Keyword.get(reg_cfg, :enabled, true) do
@@ -163,11 +178,12 @@ defmodule FreechatWeb.UserRegistrationLive do
 
   defp save_if_allowed(socket, user_params, params, reg_cfg) do
     key = socket.assigns[:rate_limit_key] || "web"
-    provided_code = Map.get(params, "invite_code", "")
+    raw_invite = Map.get(params, "invite_code", "")
+    provided_code = safe_utf8_string(raw_invite, "")
     expected_code = configured_invite_code(reg_cfg)
 
     with :ok <- RateLimiter.check_rate(:web_register, key),
-         :ok <- verify_invite_code(expected_code, provided_code) do
+         :ok <- verify_invite_code(expected_code, raw_invite) do
       do_register_user(socket, user_params)
     else
       {:error, :rate_limited} ->
@@ -228,7 +244,7 @@ defmodule FreechatWeb.UserRegistrationLive do
 
   defp verify_invite_code(expected, provided)
        when is_binary(expected) and is_binary(provided) do
-    if Plug.Crypto.secure_compare(expected, String.trim(provided)) do
+    if String.valid?(provided) and Plug.Crypto.secure_compare(expected, String.trim(provided)) do
       :ok
     else
       {:error, :invalid_invite}
@@ -236,6 +252,24 @@ defmodule FreechatWeb.UserRegistrationLive do
   end
 
   defp verify_invite_code(_, _), do: {:error, :invalid_invite}
+
+  defp safe_utf8_string(value, fallback) when is_binary(value) do
+    if String.valid?(value), do: value, else: fallback
+  end
+
+  defp safe_utf8_string(_value, fallback), do: fallback
+
+  defp valid_utf8_params?(value) when is_binary(value), do: String.valid?(value)
+
+  defp valid_utf8_params?(value) when is_map(value) do
+    Enum.all?(value, fn {k, v} -> valid_utf8_params?(k) and valid_utf8_params?(v) end)
+  end
+
+  defp valid_utf8_params?(value) when is_list(value) do
+    Enum.all?(value, &valid_utf8_params?/1)
+  end
+
+  defp valid_utf8_params?(_value), do: true
 
   defp assign_form(socket, %Ecto.Changeset{} = changeset) do
     form = to_form(changeset, as: "user")

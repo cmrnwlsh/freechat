@@ -68,6 +68,7 @@ defmodule Freechat.Chat.Room do
     room
     |> cast(attrs, [:name, :topic, :kind, :created_by_id])
     |> update_change(:name, &normalize_channel_name/1)
+    |> validate_topic_utf8()
     |> normalize_topic()
     |> validate_required([:name, :kind])
     |> validate_inclusion(:kind, [:public, :private])
@@ -98,16 +99,33 @@ defmodule Freechat.Chat.Room do
   def topic_changeset(room, attrs) do
     room
     |> cast(attrs, [:topic])
+    |> validate_topic_utf8()
     |> normalize_topic()
     |> validate_length(:topic, max: 200)
+  end
+
+  defp validate_topic_utf8(changeset) do
+    case fetch_change(changeset, :topic) do
+      {:ok, value} when is_binary(value) ->
+        if String.valid?(value),
+          do: changeset,
+          else: add_error(changeset, :topic, "must be valid UTF-8")
+
+      _ ->
+        changeset
+    end
   end
 
   defp normalize_topic(changeset) do
     update_change(changeset, :topic, fn
       value when is_binary(value) ->
-        case String.trim(value) do
-          "" -> nil
-          trimmed -> trimmed
+        if String.valid?(value) do
+          case String.trim(value) do
+            "" -> nil
+            trimmed -> trimmed
+          end
+        else
+          value
         end
 
       other ->

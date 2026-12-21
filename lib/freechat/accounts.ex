@@ -8,12 +8,23 @@ defmodule Freechat.Accounts do
 
   alias Freechat.Accounts.{Queries, Scope, User, UserSSHKey, UserToken}
   alias Freechat.DB
+  alias Phoenix.PubSub
+
+  @pubsub Freechat.PubSub
+  @profiles_topic "users:profiles"
+
+  @doc """
+  Returns the global PubSub topic for live user profile updates.
+  """
+  @spec profiles_topic() :: String.t()
+  def profiles_topic, do: @profiles_topic
 
   @doc """
   Gets a single user by id, or `nil` if not found.
   """
-  @spec get_user(binary()) :: User.t() | nil
+  @spec get_user(term()) :: User.t() | nil
   def get_user(id) when is_binary(id), do: DB.read(Queries, :get_user, [id])
+  def get_user(_), do: nil
 
   @doc """
   Gets a single user by id, raising if not found.
@@ -50,16 +61,18 @@ defmodule Freechat.Accounts do
   @spec authenticate_ssh_password(String.t(), String.t()) :: User.t() | nil
   def authenticate_ssh_password(username, password)
       when is_binary(username) and is_binary(password) do
-    case get_user_by_username(username) do
-      %User{ssh_password_enabled: false} ->
-        nil
-
-      user ->
-        if User.valid_password?(user, password), do: user, else: nil
+    if String.valid?(username) and String.valid?(password) do
+      do_authenticate_ssh_password(username, password)
+    else
+      Bcrypt.no_user_verify()
+      nil
     end
   end
 
-  def authenticate_ssh_password(_, _), do: nil
+  def authenticate_ssh_password(_, _) do
+    Bcrypt.no_user_verify()
+    nil
+  end
 
   @doc """
   Returns an `%Ecto.Changeset{}` for tracking user registration changes.
@@ -74,7 +87,17 @@ defmodule Freechat.Accounts do
   """
   @spec register_user(map()) :: {:ok, User.t()} | {:error, Ecto.Changeset.t()}
   def register_user(attrs) do
-    DB.write(Queries, :register_user, [attrs])
+    case DB.write(Queries, :register_user, [attrs]) do
+      {:ok, %User{} = user, joined_room_ids} ->
+        Enum.each(joined_room_ids, fn room_id ->
+          PubSub.broadcast(@pubsub, "room:#{room_id}", {:room_members_updated, room_id})
+        end)
+
+        {:ok, user}
+
+      error ->
+        error
+    end
   end
 
   @doc """
@@ -86,13 +109,25 @@ defmodule Freechat.Accounts do
   end
 
   @doc """
-  Updates the user password if the current password is valid, revoking old session tokens.
+  Updates the user password if the current password is valid, revoking old session tokens
+  and disconnecting active LiveView WebSockets.
+
+  Pass `exclude_token: token` when the caller will disconnect its own session via re-login
+  or LiveView termination so an in-flight `phx-trigger-action` submission is not raced.
   """
-  @spec update_user_password(User.t(), String.t(), map()) ::
+  @spec update_user_password(User.t(), String.t(), map(), keyword()) ::
           {:ok, User.t()} | {:error, Ecto.Changeset.t()}
-  def update_user_password(%User{} = user, current_password, attrs)
-      when is_binary(current_password) do
-    DB.write(Queries, :update_user_password, [user, current_password, attrs])
+  def update_user_password(%User{} = user, current_password, attrs, opts \\ [])
+      when is_binary(current_password) and is_map(attrs) and is_list(opts) do
+    case DB.write(Queries, :update_user_password, [user, current_password, attrs]) do
+      {:ok, %User{} = updated_user, revoked_tokens} ->
+        exclude_token = Keyword.get(opts, :exclude_token)
+        disconnect_revoked_sessions(revoked_tokens, exclude_token)
+        {:ok, updated_user}
+
+      error ->
+        error
+    end
   end
 
   @doc """
@@ -149,11 +184,13 @@ defmodule Freechat.Accounts do
   @doc """
   Deletes an SSH public key owned by the scoped user.
   """
-  @spec delete_user_ssh_key(Scope.t(), binary()) ::
+  @spec delete_user_ssh_key(Scope.t(), term()) ::
           {:ok, UserSSHKey.t()} | {:error, :not_found}
   def delete_user_ssh_key(%Scope{user: %User{id: user_id}}, key_id) when is_binary(key_id) do
     DB.write(Queries, :delete_user_ssh_key, [user_id, key_id])
   end
+
+  def delete_user_ssh_key(%Scope{}, _), do: {:error, :not_found}
 
   @doc """
   Enables or disables SSH password authentication for the scoped user.
@@ -167,21 +204,86 @@ defmodule Freechat.Accounts do
   end
 
   @doc """
+  Returns an `%Ecto.Changeset{}` for tracking user profile changes.
+  """
+  @spec change_user_profile(User.t(), map()) :: Ecto.Changeset.t()
+  def change_user_profile(%User{} = user, attrs \\ %{}) do
+    User.profile_changeset(user, attrs)
+  end
+
+  @doc """
+  Updates the scoped user's profile (`display_name`, `status`, and `ssh_bell_mode`)
+  and broadcasts `{:user_profile_updated, user}` to connected sessions.
+  """
+  @spec update_user_profile(Scope.t(), map()) ::
+          {:ok, User.t()} | {:error, :not_found | Ecto.Changeset.t()}
+  def update_user_profile(%Scope{user: %User{id: user_id}}, attrs) when is_map(attrs) do
+    case DB.write(Queries, :update_user_profile, [user_id, attrs]) do
+      {:ok, %User{} = updated_user} ->
+        broadcast_profile_updated(updated_user)
+        {:ok, updated_user}
+
+      error ->
+        error
+    end
+  end
+
+  @doc """
+  Updates the scoped user's SSH terminal bell preference (`:off`, `:mentions`, or `:all`).
+  """
+  @spec update_ssh_bell_mode(Scope.t(), User.ssh_bell_mode() | String.t()) ::
+          {:ok, User.t()} | {:error, :not_found | Ecto.Changeset.t()}
+  def update_ssh_bell_mode(%Scope{user: %User{id: user_id}}, mode) do
+    case DB.write(Queries, :update_ssh_bell_mode, [user_id, mode]) do
+      {:ok, %User{} = updated_user} ->
+        PubSub.broadcast(
+          @pubsub,
+          user_rooms_topic(user_id),
+          {:user_profile_updated, updated_user}
+        )
+
+        {:ok, updated_user}
+
+      error ->
+        error
+    end
+  end
+
+  @doc """
   Authenticates an incoming OTP `:ssh` public key against `username`'s stored keys,
   updating `last_used_at` on success.
   """
   @spec authenticate_ssh_public_key(String.t(), term()) :: boolean()
   def authenticate_ssh_public_key(username, incoming_pubkey) when is_binary(username) do
-    normalized = User.normalize_username(username)
-
-    if normalized == "" do
-      false
+    if String.valid?(username) do
+      normalized = User.normalize_username(username)
+      if normalized == "", do: false, else: verify_ssh_key(normalized, incoming_pubkey)
     else
-      verify_ssh_key(normalized, incoming_pubkey)
+      false
     end
   end
 
   def authenticate_ssh_public_key(_, _), do: false
+
+  defp do_authenticate_ssh_password(username, password) do
+    case get_user_by_username(username) do
+      %User{ssh_password_enabled: false} ->
+        Bcrypt.no_user_verify()
+        nil
+
+      user ->
+        if User.valid_password?(user, password), do: user, else: nil
+    end
+  end
+
+  defp disconnect_revoked_sessions(tokens, exclude_token) do
+    Enum.each(tokens, fn token ->
+      if token != exclude_token do
+        topic = "users_sessions:#{Base.url_encode64(token)}"
+        FreechatWeb.Endpoint.broadcast(topic, "disconnect", %{})
+      end
+    end)
+  end
 
   defp verify_ssh_key(normalized_username, incoming_pubkey) do
     fingerprint = UserSSHKey.fingerprint_for_key(incoming_pubkey)
@@ -205,4 +307,12 @@ defmodule Freechat.Accounts do
   catch
     _, _ -> false
   end
+
+  defp broadcast_profile_updated(%User{id: user_id} = user) do
+    PubSub.broadcast(@pubsub, @profiles_topic, {:user_profile_updated, user})
+    PubSub.broadcast(@pubsub, user_rooms_topic(user_id), {:user_profile_updated, user})
+    :ok
+  end
+
+  defp user_rooms_topic(user_id), do: "user:#{user_id}:rooms"
 end

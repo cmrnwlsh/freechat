@@ -39,6 +39,8 @@ defmodule Freechat.Accounts.UserSSHKey do
   def changeset(ssh_key, attrs) do
     ssh_key
     |> cast(attrs, [:title, :public_key])
+    |> validate_utf8(:title)
+    |> validate_utf8(:public_key)
     |> trim_field(:title)
     |> trim_field(:public_key)
     |> validate_required([:title, :public_key])
@@ -53,12 +55,11 @@ defmodule Freechat.Accounts.UserSSHKey do
   """
   @spec decode_public_key(String.t()) :: {:ok, term(), String.t()} | :error
   def decode_public_key(raw_key) when is_binary(raw_key) do
-    trimmed = String.trim(raw_key)
-
-    if trimmed == "" do
-      :error
+    if String.valid?(raw_key) do
+      trimmed = String.trim(raw_key)
+      if trimmed == "", do: :error, else: do_decode_public_key(trimmed)
     else
-      do_decode_public_key(trimmed)
+      :error
     end
   end
 
@@ -90,21 +91,39 @@ defmodule Freechat.Accounts.UserSSHKey do
 
   defp validate_and_fingerprint_public_key(changeset) do
     case get_change(changeset, :public_key) do
-      nil ->
+      raw_key when is_binary(raw_key) ->
+        if String.valid?(raw_key),
+          do: decode_and_put_fingerprint(changeset, raw_key),
+          else: changeset
+
+      _ ->
         changeset
+    end
+  end
 
-      raw_key ->
-        case decode_public_key(raw_key) do
-          {:ok, _decoded, fingerprint} ->
-            put_change(changeset, :fingerprint, fingerprint)
+  defp decode_and_put_fingerprint(changeset, raw_key) do
+    case decode_public_key(raw_key) do
+      {:ok, _decoded, fingerprint} ->
+        put_change(changeset, :fingerprint, fingerprint)
 
-          :error ->
-            add_error(
-              changeset,
-              :public_key,
-              "must be a valid single OpenSSH public key (e.g. ssh-ed25519 or ssh-rsa)"
-            )
-        end
+      :error ->
+        add_error(
+          changeset,
+          :public_key,
+          "must be a valid single OpenSSH public key (e.g. ssh-ed25519 or ssh-rsa)"
+        )
+    end
+  end
+
+  defp validate_utf8(changeset, field) do
+    case fetch_change(changeset, field) do
+      {:ok, value} when is_binary(value) ->
+        if String.valid?(value),
+          do: changeset,
+          else: add_error(changeset, field, "must be valid UTF-8")
+
+      _ ->
+        changeset
     end
   end
 

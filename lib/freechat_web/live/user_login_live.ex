@@ -76,4 +76,7 @@ defmodule FreechatWeb.UserLoginLive do
     </Layouts.app>
     """
   end
+
+  @impl true
+  def handle_event(_event, _params, socket), do: {:noreply, socket}
 end

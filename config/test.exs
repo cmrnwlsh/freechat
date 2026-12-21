@@ -27,7 +27,11 @@ config :freechat, :rate_limits,
   ssh_auth: {10, 60_000},
   ssh_auth_ip: {20, 60_000},
   ssh_auth_global: {60, 60_000},
-  chat_message: {200, 10_000}
+  ssh_pubkey: {200, 60_000},
+  ssh_pubkey_global: {600, 60_000},
+  chat_message: {200, 10_000},
+  chat_reaction: {200, 10_000},
+  image_upload: {100, 60_000}
 
 config :freechat, FreechatWeb.Endpoint,
   http: [ip: {127, 0, 0, 1}, port: 4002],

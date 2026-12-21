@@ -21,6 +21,7 @@ defmodule FreechatWeb.UserAuth do
   """
   @spec log_in_user(Plug.Conn.t(), Accounts.User.t(), map()) :: Plug.Conn.t()
   def log_in_user(conn, user, params \\ %{}) do
+    revoke_previous_session(conn)
     token = Accounts.generate_user_session_token(user)
     user_return_to = get_session(conn, :user_return_to)
 
@@ -54,9 +55,14 @@ defmodule FreechatWeb.UserAuth do
   """
   @spec fetch_current_scope(Plug.Conn.t(), keyword()) :: Plug.Conn.t()
   def fetch_current_scope(conn, _opts) do
-    {user_token, conn} = ensure_user_token(conn)
-    user = user_token && Accounts.get_user_by_session_token(user_token)
-    assign(conn, :current_scope, Scope.for_user(user))
+    case get_session(conn, :user_token) do
+      token when is_binary(token) ->
+        user = Accounts.get_user_by_session_token(token)
+        assign(conn, :current_scope, Scope.for_user(user))
+
+      _ ->
+        fetch_scope_from_remember_me_cookie(conn)
+    end
   end
 
   @doc """
@@ -85,6 +91,24 @@ defmodule FreechatWeb.UserAuth do
       |> put_flash(:error, "Please log in to access Freechat.")
       |> maybe_store_return_to()
       |> redirect(to: ~p"/login")
+      |> halt()
+    end
+  end
+
+  @doc """
+  Plug enforcing an authenticated user on media routes with a plain-text `401` response
+  (no HTML redirect, flash write, or `:user_return_to` session mutation).
+  """
+  @spec require_authenticated_media(Plug.Conn.t(), keyword()) :: Plug.Conn.t()
+  def require_authenticated_media(conn, _opts) do
+    if conn.assigns[:current_scope] && conn.assigns[:current_scope].user do
+      conn
+    else
+      conn
+      |> put_resp_content_type("text/plain")
+      |> put_resp_header("x-content-type-options", "nosniff")
+      |> put_resp_header("cache-control", "no-store")
+      |> send_resp(:unauthorized, "Unauthorized")
       |> halt()
     end
   end
@@ -133,23 +157,59 @@ defmodule FreechatWeb.UserAuth do
     end)
   end
 
+  defp revoke_previous_session(conn) do
+    if prev_token = get_session(conn, :user_token) do
+      Accounts.delete_user_session_token(prev_token)
+    end
+
+    if prev_live_socket_id = get_session(conn, :live_socket_id) do
+      FreechatWeb.Endpoint.broadcast(prev_live_socket_id, "disconnect", %{})
+    end
+
+    :ok
+  end
+
   defp maybe_write_remember_me_cookie(conn, token, %{"remember_me" => "true"}) do
     put_resp_cookie(conn, @remember_me_cookie, token, @remember_me_options)
   end
 
-  defp maybe_write_remember_me_cookie(conn, _token, _params), do: conn
+  defp maybe_write_remember_me_cookie(conn, _token, _params) do
+    delete_resp_cookie(conn, @remember_me_cookie)
+  end
 
-  defp ensure_user_token(conn) do
-    if token = get_session(conn, :user_token) do
-      {token, conn}
+  defp fetch_scope_from_remember_me_cookie(conn) do
+    conn = fetch_cookies(conn, signed: [@remember_me_cookie])
+
+    case conn.cookies[@remember_me_cookie] do
+      token when is_binary(token) ->
+        authenticate_remember_me_token(conn, token)
+
+      _ ->
+        conn
+        |> maybe_clear_invalid_remember_me_cookie()
+        |> assign(:current_scope, Scope.for_user(nil))
+    end
+  end
+
+  defp authenticate_remember_me_token(conn, token) do
+    case Accounts.get_user_by_session_token(token) do
+      %Accounts.User{} = user ->
+        conn
+        |> put_token_in_session(token)
+        |> assign(:current_scope, Scope.for_user(user))
+
+      nil ->
+        conn
+        |> delete_resp_cookie(@remember_me_cookie)
+        |> assign(:current_scope, Scope.for_user(nil))
+    end
+  end
+
+  defp maybe_clear_invalid_remember_me_cookie(conn) do
+    if Map.has_key?(conn.req_cookies, @remember_me_cookie) do
+      delete_resp_cookie(conn, @remember_me_cookie)
     else
-      conn = fetch_cookies(conn, signed: [@remember_me_cookie])
-
-      if token = conn.cookies[@remember_me_cookie] do
-        {token, put_token_in_session(conn, token)}
-      else
-        {nil, conn}
-      end
+      conn
     end
   end
 
