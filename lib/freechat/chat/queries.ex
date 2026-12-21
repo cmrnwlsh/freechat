@@ -273,12 +273,15 @@ defmodule Freechat.Chat.Queries do
       %User{} = target ->
         dm_key = Room.dm_key_for(requester_id, target.id)
 
-        Repo.transaction(fn ->
-          room = find_or_insert_dm_room!(dm_key, requester_id)
-          insert_membership!(room.id, requester_id, :member)
-          insert_membership!(room.id, target.id, :member, nil)
-          {room, target}
-        end)
+        Repo.transaction(
+          fn ->
+            room = find_or_insert_dm_room!(dm_key, requester_id)
+            insert_membership!(room.id, requester_id, :member)
+            insert_membership!(room.id, target.id, :member, nil)
+            {room, target}
+          end,
+          mode: :immediate
+        )
         |> case do
           {:ok, {room, target_user}} -> {:ok, room, target_user}
           {:error, reason} -> {:error, reason}
@@ -402,11 +405,17 @@ defmodule Freechat.Chat.Queries do
           {:ok, Message.t(), [Message.t()], [map()]}
           | {:error, :not_found | :unauthorized | :forbidden}
   def delete_message(user_id, message_id) do
-    Repo.transaction(
-      fn -> do_delete_message(user_id, message_id) end,
-      mode: :immediate
-    )
-    |> unwrap_delete_result()
+    case cast_uuid_or_not_found(message_id) do
+      {:ok, valid_id} ->
+        Repo.transaction(
+          fn -> do_delete_message(user_id, valid_id) end,
+          mode: :immediate
+        )
+        |> unwrap_delete_result()
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   @spec toggle_reaction(binary(), term(), term()) ::
@@ -626,7 +635,7 @@ defmodule Freechat.Chat.Queries do
 
   defp perform_message_delete(message) do
     child_ids = child_reply_ids(message.id)
-    mark_replies_deleted(child_ids)
+    mark_all_replies_deleted(message.id)
     {:ok, deleted} = Repo.delete(message)
     affected_children = load_hydrated_messages_by_ids(child_ids)
     members = room_members_summary(deleted.room_id)
@@ -642,15 +651,14 @@ defmodule Freechat.Chat.Queries do
     from(m in Message,
       where: m.reply_to_id == ^parent_id,
       order_by: [asc: m.inserted_at, asc: m.id],
+      limit: @max_edit_reply_refresh,
       select: m.id
     )
     |> Repo.all()
   end
 
-  defp mark_replies_deleted([]), do: :ok
-
-  defp mark_replies_deleted(child_ids) do
-    from(m in Message, where: m.id in ^child_ids)
+  defp mark_all_replies_deleted(parent_id) do
+    from(m in Message, where: m.reply_to_id == ^parent_id)
     |> Repo.update_all(set: [reply_to_deleted: true, reply_to_id: nil])
 
     :ok

@@ -9,8 +9,8 @@ defmodule FreechatWeb.AttachmentController do
   alias Freechat.Chat
   alias Freechat.Chat.MessageAttachment
 
-  @cache_control "private, max-age=31536000, immutable"
-  @media_csp "default-src 'none'; sandbox"
+  @cache_control "private, no-cache"
+  @media_csp "default-src 'none'; frame-ancestors 'none'; sandbox"
 
   @doc """
   Serves an attachment binary for members of the attachment's room, returning
@@ -69,9 +69,11 @@ defmodule FreechatWeb.AttachmentController do
     if etag_matches?(conn, attachment.sha256) do
       send_resp(conn, :not_modified, "")
     else
+      safe_type = safe_content_type(attachment.content_type)
+
       conn
-      |> put_resp_content_type(safe_content_type(attachment.content_type), nil)
-      |> put_resp_header("content-disposition", content_disposition(attachment))
+      |> put_resp_content_type(safe_type, nil)
+      |> put_resp_header("content-disposition", content_disposition(attachment, safe_type))
       |> send_resp(:ok, blob)
     end
   end
@@ -93,15 +95,19 @@ defmodule FreechatWeb.AttachmentController do
     end
   end
 
-  defp content_disposition(%MessageAttachment{filename: filename, content_type: content_type}) do
+  defp content_disposition(
+         %MessageAttachment{filename: filename, content_type: content_type},
+         safe_type
+       ) do
     clean = MessageAttachment.sanitize_filename(filename, content_type)
+    disposition = if safe_type == "application/octet-stream", do: "attachment", else: "inline"
 
     if safe_ascii_filename?(clean) do
-      ~s(inline; filename="#{clean}")
+      ~s(#{disposition}; filename="#{clean}")
     else
       ascii_fallback = ascii_fallback_filename(clean, content_type)
       encoded = URI.encode(clean, &rfc5987_attr_char?/1)
-      ~s(inline; filename="#{ascii_fallback}"; filename*=UTF-8''#{encoded})
+      ~s(#{disposition}; filename="#{ascii_fallback}"; filename*=UTF-8''#{encoded})
     end
   end
 

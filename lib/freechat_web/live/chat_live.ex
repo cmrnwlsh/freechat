@@ -426,13 +426,18 @@ defmodule FreechatWeb.ChatLive do
   def handle_event("tab_visibility", %{"visible" => visible}, socket) when is_boolean(visible) do
     was_visible = socket.assigns.tab_visible
     socket = assign(socket, :tab_visible, visible)
+    scope = socket.assigns.current_scope
 
-    if visible and connected?(socket) and should_mark_visible_room_read?(socket, was_visible) do
-      scope = socket.assigns.current_scope
-      _ = Chat.mark_room_read(scope, socket.assigns.active_room_id)
-      {:noreply, assign_rooms_and_title(socket, Chat.list_sidebar_rooms(scope))}
-    else
-      {:noreply, socket}
+    cond do
+      visible and connected?(socket) and should_mark_visible_room_read?(socket, was_visible) ->
+        _ = Chat.mark_room_read(scope, socket.assigns.active_room_id)
+        {:noreply, assign_rooms_and_title(socket, Chat.list_sidebar_rooms(scope))}
+
+      not visible and was_visible ->
+        {:noreply, dismiss_unread_divider(socket, scope)}
+
+      true ->
+        {:noreply, socket}
     end
   end
 
@@ -986,7 +991,9 @@ defmodule FreechatWeb.ChatLive do
   defp handle_send_message_submit(socket, room_id, body) do
     socket = prune_socket_consumed_upload_refs(socket)
     upload = socket.assigns.uploads.images
-    active_entries = active_upload_entries(upload.entries, socket.assigns.consumed_upload_refs)
+
+    active_entries =
+      active_upload_entries(upload, upload.entries, socket.assigns.consumed_upload_refs)
 
     cond do
       upload.errors != [] ->
@@ -1024,20 +1031,14 @@ defmodule FreechatWeb.ChatLive do
   defp send_image_message(socket, room_id, body, active_entries) do
     scope = socket.assigns.current_scope
     reply_to_id = socket.assigns.replying_to && socket.assigns.replying_to.id
+    loader = fn -> read_postponed_attachments(socket, active_entries) end
 
-    case read_postponed_attachments(socket, active_entries) do
-      {:ok, attachments} ->
-        opts =
-          []
-          |> maybe_put_opt(:reply_to_id, reply_to_id)
-          |> maybe_put_opt(:attachments, attachments)
+    opts =
+      [attachments: loader, attachment_count: length(active_entries)]
+      |> maybe_put_opt(:reply_to_id, reply_to_id)
 
-        Chat.send_message(scope, room_id, body, :web, opts)
-        |> handle_send_result(socket, room_id, body, active_entries)
-
-      {:error, reason} ->
-        handle_send_error(reason, socket, room_id, body, active_entries)
-    end
+    Chat.send_message(scope, room_id, body, :web, opts)
+    |> handle_send_result(socket, room_id, body, active_entries)
   end
 
   defp handle_send_result({:ok, message}, socket, _room_id, _body, image_entries) do
@@ -1236,9 +1237,10 @@ defmodule FreechatWeb.ChatLive do
     end
   end
 
-  defp active_upload_entries(entries, consumed_refs) do
+  defp active_upload_entries(upload, entries, consumed_refs) do
     Enum.reject(entries, fn entry ->
-      entry.cancelled? or consumed_upload_entry?(entry, consumed_refs)
+      entry.cancelled? or consumed_upload_entry?(entry, consumed_refs) or
+        dead_upload_channel?(upload, entry)
     end)
   end
 
@@ -1293,7 +1295,22 @@ defmodule FreechatWeb.ChatLive do
 
     case get_in(socket.assigns, [:uploads, :images]) do
       %{entries: entries} = upload ->
-        entries
+        {dead_entries, live_entries} =
+          Enum.split_with(entries, &dead_upload_channel?(upload, &1))
+
+        socket =
+          if dead_entries == [] do
+            socket
+          else
+            updated_refs =
+              Enum.reduce(dead_entries, consumed_refs, fn entry, acc ->
+                MapSet.put(acc, upload_entry_key(entry))
+              end)
+
+            assign(socket, :consumed_upload_refs, updated_refs)
+          end
+
+        live_entries
         |> Enum.filter(&cancellable_entry?(upload, &1, consumed_refs))
         |> Enum.reduce(socket, fn entry, acc -> cancel_upload(acc, :images, entry.ref) end)
 
@@ -1462,11 +1479,16 @@ defmodule FreechatWeb.ChatLive do
     typing_users = Map.delete(socket.assigns.typing_users, message.user_id)
 
     socket =
-      if socket.assigns.tab_visible do
-        _ = Chat.mark_room_read(scope, message.room_id)
-        socket
-      else
-        maybe_set_unread_divider(socket, message, scope.user.id)
+      cond do
+        socket.assigns.tab_visible and message.user_id == scope.user.id ->
+          dismiss_unread_divider(socket, scope)
+
+        socket.assigns.tab_visible ->
+          _ = Chat.mark_room_read(scope, message.room_id)
+          socket
+
+        true ->
+          maybe_set_unread_divider(socket, message, scope.user.id)
       end
 
     socket

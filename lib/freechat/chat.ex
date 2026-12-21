@@ -319,8 +319,9 @@ defmodule Freechat.Chat do
   def send_message(%Scope{user: %User{id: user_id}}, room_id, body, origin \\ :web, opts \\ [])
       when origin in [:web, :ssh] do
     with {:ok, reply_to_id, raw_attachments} <- parse_send_opts(opts),
-         :ok <- check_send_rate_limits(user_id, raw_attachments),
-         {:ok, validated_attachments} <- validate_attachments(raw_attachments),
+         :ok <- check_send_rate_limits(user_id, raw_attachments, opts),
+         {:ok, resolved_attachments} <- resolve_lazy_attachments(raw_attachments),
+         {:ok, validated_attachments} <- validate_attachments(resolved_attachments),
          {:ok, %Message{} = message, %Room{} = room, members} <-
            DB.write(Queries, :send_message, [
              user_id,
@@ -449,6 +450,7 @@ defmodule Freechat.Chat do
 
   defp extract_raw_attachments(nil), do: {:ok, []}
   defp extract_raw_attachments([]), do: {:ok, []}
+  defp extract_raw_attachments(loader) when is_function(loader, 0), do: {:ok, loader}
 
   defp extract_raw_attachments(attachments) when is_list(attachments) do
     walk_raw_attachments(attachments, 0, [])
@@ -476,12 +478,46 @@ defmodule Freechat.Chat do
        when is_binary(filename) and is_binary(data),
        do: true
 
+  defp valid_attachment_shape?(%{filename: filename, reader: reader})
+       when is_binary(filename) and is_function(reader, 0),
+       do: true
+
   defp valid_attachment_shape?(_entry), do: false
 
-  defp check_send_rate_limits(user_id, []), do: RateLimiter.check_rate(:chat_message, user_id)
+  defp resolve_lazy_attachments(loader) when is_function(loader, 0) do
+    case loader.() do
+      {:ok, attachments} when is_list(attachments) ->
+        extract_raw_attachments(attachments)
 
-  defp check_send_rate_limits(user_id, _raw_attachments) do
-    RateLimiter.check_rates([{:chat_message, user_id}, {:image_upload, user_id}])
+      {:error, reason} ->
+        {:error, reason}
+
+      _other ->
+        {:error, :invalid_attachment}
+    end
+  end
+
+  defp resolve_lazy_attachments(attachments) when is_list(attachments) do
+    {:ok, attachments}
+  end
+
+  defp check_send_rate_limits(user_id, [], _opts),
+    do: RateLimiter.check_rate(:chat_message, user_id)
+
+  defp check_send_rate_limits(user_id, loader, opts) when is_function(loader, 0) do
+    count =
+      case Keyword.get(opts, :attachment_count, 1) do
+        n when is_integer(n) and n > 0 -> min(n, @max_attachments_per_message)
+        _ -> 1
+      end
+
+    upload_checks = List.duplicate({:image_upload, user_id}, count)
+    RateLimiter.check_rates([{:chat_message, user_id} | upload_checks])
+  end
+
+  defp check_send_rate_limits(user_id, raw_attachments, _opts) when is_list(raw_attachments) do
+    upload_checks = List.duplicate({:image_upload, user_id}, length(raw_attachments))
+    RateLimiter.check_rates([{:chat_message, user_id} | upload_checks])
   end
 
   defp validate_attachments([]), do: {:ok, []}
@@ -497,6 +533,20 @@ defmodule Freechat.Chat do
     |> case do
       {:ok, validated} -> {:ok, Enum.reverse(validated)}
       error -> error
+    end
+  end
+
+  defp validate_single_attachment(%{filename: filename, reader: reader})
+       when is_binary(filename) and is_function(reader, 0) do
+    case reader.() do
+      {:ok, data} when is_binary(data) ->
+        validate_single_attachment(%{filename: filename, data: data})
+
+      {:error, reason} ->
+        {:error, reason}
+
+      _other ->
+        {:error, :invalid_attachment}
     end
   end
 

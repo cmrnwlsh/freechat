@@ -16,6 +16,7 @@ defmodule Freechat.TUI.ImageCache do
   alias Freechat.TUI.ImageTaskSupervisor
 
   @default_max_entries 8
+  @default_max_bytes 32 * 1024 * 1024
   @default_max_errors 32
   @default_font_size {10, 20}
   @default_max_rows 8
@@ -25,10 +26,12 @@ defmodule Freechat.TUI.ImageCache do
   @worker_exit_flush_ms 50
 
   defstruct max_entries: @default_max_entries,
+            max_bytes: @default_max_bytes,
             max_errors: @default_max_errors,
             generation: 0,
             seq: 0,
             entries: %{},
+            entry_bytes: %{},
             access: %{},
             errors: %{},
             in_flight: MapSet.new(),
@@ -36,10 +39,12 @@ defmodule Freechat.TUI.ImageCache do
 
   @type t :: %__MODULE__{
           max_entries: pos_integer(),
+          max_bytes: pos_integer(),
           max_errors: pos_integer(),
           generation: non_neg_integer(),
           seq: non_neg_integer(),
           entries: %{optional(binary()) => ImageWidget.t()},
+          entry_bytes: %{optional(binary()) => non_neg_integer()},
           access: %{optional(binary()) => non_neg_integer()},
           errors: %{optional(binary()) => term()},
           in_flight: MapSet.t(binary()),
@@ -62,6 +67,7 @@ defmodule Freechat.TUI.ImageCache do
   def new(opts \\ []) when is_list(opts) do
     %__MODULE__{
       max_entries: positive_int(Keyword.get(opts, :max_entries), @default_max_entries),
+      max_bytes: positive_int(Keyword.get(opts, :max_bytes), @default_max_bytes),
       max_errors: positive_int(Keyword.get(opts, :max_errors), @default_max_errors)
     }
   end
@@ -80,6 +86,7 @@ defmodule Freechat.TUI.ImageCache do
       | generation: cache.generation + 1,
         seq: 0,
         entries: %{},
+        entry_bytes: %{},
         access: %{},
         errors: %{},
         in_flight: MapSet.new(),
@@ -111,6 +118,7 @@ defmodule Freechat.TUI.ImageCache do
       %{
         cache
         | entries: Map.drop(cache.entries, ids),
+          entry_bytes: Map.drop(cache.entry_bytes, ids),
           access: Map.drop(cache.access, ids),
           errors: Map.drop(cache.errors, ids),
           in_flight: Enum.reduce(ids, cache.in_flight, &MapSet.delete(&2, &1)),
@@ -238,17 +246,20 @@ defmodule Freechat.TUI.ImageCache do
       when is_binary(attachment_id) and attachment_id != "" do
     next_seq = cache.seq + 1
     entries = Map.put(cache.entries, attachment_id, image)
+    entry_bytes = Map.put(cache.entry_bytes, attachment_id, estimate_image_bytes(image))
     errors = Map.delete(cache.errors, attachment_id)
     access = Map.put(cache.access, attachment_id, next_seq)
     in_flight = MapSet.delete(cache.in_flight, attachment_id)
     in_flight_pids = Map.delete(cache.in_flight_pids, attachment_id)
 
-    {entries, access} = evict_if_over(entries, access, cache.max_entries)
+    {entries, entry_bytes, access} =
+      evict_entries_over(entries, entry_bytes, access, cache.max_entries, cache.max_bytes)
 
     %{
       cache
       | seq: next_seq,
         entries: entries,
+        entry_bytes: entry_bytes,
         errors: errors,
         access: access,
         in_flight: in_flight,
@@ -469,7 +480,6 @@ defmodule Freechat.TUI.ImageCache do
 
   defp stop_tasks(pids) do
     me = self()
-    sup_pid = Process.whereis(ImageTaskSupervisor)
 
     targets =
       pids
@@ -477,26 +487,11 @@ defmodule Freechat.TUI.ImageCache do
       |> Enum.uniq()
       |> Enum.map(fn pid -> {pid, Process.monitor(pid)} end)
 
-    Enum.each(targets, fn {pid, _mref} -> signal_task_shutdown(sup_pid, pid) end)
+    # Signal tasks directly instead of calling Task.Supervisor.terminate_child/2
+    # so a slow Rustler NIF decode cannot head-of-line block the global supervisor.
+    Enum.each(targets, fn {pid, _mref} -> Process.exit(pid, :shutdown) end)
     Enum.each(targets, fn {pid, mref} -> await_task_down(pid, mref) end)
     :ok
-  end
-
-  defp signal_task_shutdown(sup_pid, pid) when is_pid(sup_pid) do
-    case terminate_supervised_child(sup_pid, pid) do
-      :ok -> :ok
-      {:error, :not_found} -> Process.exit(pid, :shutdown)
-    end
-  end
-
-  defp signal_task_shutdown(_sup_pid, pid) do
-    Process.exit(pid, :shutdown)
-  end
-
-  defp terminate_supervised_child(sup_pid, pid) do
-    Task.Supervisor.terminate_child(sup_pid, pid)
-  catch
-    :exit, _reason -> {:error, :not_found}
   end
 
   defp await_task_down(pid, mref) do
@@ -533,7 +528,10 @@ defmodule Freechat.TUI.ImageCache do
   end
 
   defp start_supervised_task(sup_pid, fun) do
-    Task.Supervisor.start_child(sup_pid, fun)
+    case Task.Supervisor.start_child(sup_pid, fun) do
+      {:error, :max_children} -> {:error, :max_children}
+      other -> other
+    end
   catch
     :exit, _reason -> Task.start(fun)
   end
@@ -579,6 +577,7 @@ defmodule Freechat.TUI.ImageCache do
     next_seq = cache.seq + 1
     errors = Map.put(cache.errors, attachment_id, reason)
     entries = Map.delete(cache.entries, attachment_id)
+    entry_bytes = Map.delete(cache.entry_bytes, attachment_id)
     access = Map.put(cache.access, attachment_id, next_seq)
     in_flight = MapSet.delete(cache.in_flight, attachment_id)
     in_flight_pids = Map.delete(cache.in_flight_pids, attachment_id)
@@ -589,11 +588,56 @@ defmodule Freechat.TUI.ImageCache do
       cache
       | seq: next_seq,
         entries: entries,
+        entry_bytes: entry_bytes,
         errors: errors,
         access: access,
         in_flight: in_flight,
         in_flight_pids: in_flight_pids
     }
+  end
+
+  defp estimate_image_bytes(%ImageWidget{state: ref} = widget) when is_reference(ref) do
+    case Image.dimensions(widget) do
+      {w, h} when is_integer(w) and w > 0 and is_integer(h) and h > 0 -> w * h * 4
+      _ -> 0
+    end
+  rescue
+    _ -> 0
+  catch
+    _, _ -> 0
+  end
+
+  defp estimate_image_bytes(_widget), do: 0
+
+  defp evict_entries_over(entries, entry_bytes, access, max_entries, max_bytes) do
+    total_bytes = entry_bytes |> Map.values() |> Enum.sum()
+
+    cond do
+      map_size(entries) > max_entries ->
+        lru_key = Enum.min_by(Map.keys(entries), &Map.get(access, &1, 0))
+
+        evict_entries_over(
+          Map.delete(entries, lru_key),
+          Map.delete(entry_bytes, lru_key),
+          Map.delete(access, lru_key),
+          max_entries,
+          max_bytes
+        )
+
+      total_bytes > max_bytes and map_size(entries) > 1 ->
+        lru_key = Enum.min_by(Map.keys(entries), &Map.get(access, &1, 0))
+
+        evict_entries_over(
+          Map.delete(entries, lru_key),
+          Map.delete(entry_bytes, lru_key),
+          Map.delete(access, lru_key),
+          max_entries,
+          max_bytes
+        )
+
+      true ->
+        {entries, entry_bytes, access}
+    end
   end
 
   defp evict_if_over(map, access, limit) when map_size(map) <= limit do

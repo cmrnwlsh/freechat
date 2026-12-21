@@ -45,6 +45,7 @@ defmodule Freechat.Accounts.UserSSHKey do
     |> trim_field(:public_key)
     |> validate_required([:title, :public_key])
     |> validate_length(:title, min: 1, max: 80)
+    |> validate_length(:public_key, max: 16_384, count: :bytes)
     |> validate_and_fingerprint_public_key()
     |> unique_constraint(:fingerprint, message: "this SSH public key is already registered")
   end

@@ -72,17 +72,20 @@ const normalizeMimeType = (mime) =>
 const normalizePastedImage = (file, index, fallbackMime = "") => {
   if (!file) return file
   const normalizedMime = normalizeMimeType(file.type) || normalizeMimeType(fallbackMime)
-  const hasExt = typeof file.name === "string" && /\.[a-z0-9]{2,5}$/i.test(file.name.trim())
+  const acceptedExtRegex = /\.(png|jpe?g|gif|webp)$/i
+  const trimmedName = typeof file.name === "string" ? file.name.trim() : ""
+  const hasAcceptedExt = trimmedName !== "" && acceptedExtRegex.test(trimmedName)
   const mimeNeedsNormalization = normalizedMime !== "" && file.type !== normalizedMime
-  if (hasExt && !mimeNeedsNormalization) return file
+  if (hasAcceptedExt && !mimeNeedsNormalization) return file
 
   const ext = IMAGE_MIME_EXTENSIONS[normalizedMime]
-  if (!ext && !hasExt) return file
+  if (!ext && !hasAcceptedExt) return file
   if (typeof File === "undefined") return file
 
-  const filename = hasExt
-    ? file.name.trim()
-    : `pasted-image-${Date.now()}-${index + 1}.${ext}`
+  const baseName = trimmedName.replace(/\.[a-z0-9]{1,8}$/i, "")
+  const filename = hasAcceptedExt
+    ? trimmedName
+    : `${baseName || `pasted-image-${Date.now()}-${index + 1}`}.${ext}`
   try {
     return new File([file], filename, {
       type: normalizedMime || file.type,
@@ -248,6 +251,7 @@ const Hooks = {
       this.el.addEventListener("load", this.onMediaLoad, true)
       this.jumpBtn?.addEventListener("click", this.onJumpClick)
       window.addEventListener("resize", this.onResize)
+      window.visualViewport?.addEventListener("resize", this.onResize)
 
       if (typeof ResizeObserver !== "undefined") {
         this.resizeObserver = new ResizeObserver(() => this.handleResize())
@@ -348,6 +352,7 @@ const Hooks = {
       this.el.removeEventListener("load", this.onMediaLoad, true)
       this.jumpBtn?.removeEventListener("click", this.onJumpClick)
       window.removeEventListener("resize", this.onResize)
+      window.visualViewport?.removeEventListener("resize", this.onResize)
       this.resizeObserver?.disconnect()
       this.highlightTimers.forEach((timerId) => clearTimeout(timerId))
       this.highlightTimers.clear()
@@ -405,6 +410,7 @@ const Hooks = {
       if (!target || !this.el.contains(target)) return
 
       this.cancelAutoScroll()
+      this.wasNearBottom = false
       this.prependGuardScrollTop = null
       this.prependAnchored = false
       target.scrollIntoView({behavior: "smooth", block: "center"})
@@ -525,7 +531,17 @@ const Hooks = {
         this.closeMentions()
       }
       this.onPaste = (event) => this.handlePaste(event)
-      this.onPopoverPointerDown = (event) => {
+      this.onSelectionChange = () => {
+        if (this.mode === "message" && document.activeElement === this.el) {
+          this.updateMentions()
+        }
+      }
+      this.onPopoverMouseDown = (event) => {
+        // Keep focus on the textarea when interacting with popover items or scrollbar.
+        event.preventDefault()
+      }
+      this.onPopoverClick = (event) => {
+        if (event.button !== 0) return
         const option = event.target?.closest?.("[data-mention-username]")
         if (!option || !this.popover?.contains(option)) return
         event.preventDefault()
@@ -546,10 +562,12 @@ const Hooks = {
 
       if (this.mode === "message") {
         this.el.addEventListener("paste", this.onPaste)
+        document.addEventListener("selectionchange", this.onSelectionChange)
       }
 
       if (this.popover) {
-        this.popover.addEventListener(this.pointerEventName, this.onPopoverPointerDown)
+        this.popover.addEventListener("mousedown", this.onPopoverMouseDown)
+        this.popover.addEventListener("click", this.onPopoverClick)
       }
 
       this.autoResize()
@@ -610,10 +628,12 @@ const Hooks = {
 
       if (this.mode === "message") {
         this.el.removeEventListener("paste", this.onPaste)
+        document.removeEventListener("selectionchange", this.onSelectionChange)
       }
 
       if (this.popover) {
-        this.popover.removeEventListener(this.pointerEventName, this.onPopoverPointerDown)
+        this.popover.removeEventListener("mousedown", this.onPopoverMouseDown)
+        this.popover.removeEventListener("click", this.onPopoverClick)
       }
 
       this.closeMentions()
@@ -643,6 +663,7 @@ const Hooks = {
     },
     submitForm() {
       if (!this.form) return
+      if (this.el.readOnly || this.form.classList.contains("phx-submit-loading")) return
       if (typeof this.form.requestSubmit === "function") {
         this.form.requestSubmit()
       } else {
@@ -698,6 +719,9 @@ const Hooks = {
         !event.metaKey &&
         !event.altKey
       ) {
+        if (window.matchMedia?.("(pointer: coarse)")?.matches) {
+          return
+        }
         event.preventDefault()
         if (this.mode === "edit") {
           this.submitForm()
@@ -713,6 +737,8 @@ const Hooks = {
       }
     },
     handlePaste(event) {
+      const plainText = event.clipboardData?.getData?.("text/plain") || ""
+      if (plainText !== "") return
       const imageFiles = extractClipboardImages(event.clipboardData)
       if (imageFiles.length === 0) return
 
@@ -955,6 +981,7 @@ const Hooks = {
       window.removeEventListener("storage", this.onStorage)
     },
     async handleToggleClick() {
+      if (this.toggling) return
       if (!hasNotificationAPI()) {
         this.syncUI()
         return
@@ -981,6 +1008,7 @@ const Hooks = {
         return
       }
 
+      this.toggling = true
       try {
         const permission = await window.Notification.requestPermission()
         if (this.isDestroyed) return
@@ -992,6 +1020,8 @@ const Hooks = {
         this.enabled = false
         writeNotifyPref(false)
         this.syncUI()
+      } finally {
+        this.toggling = false
       }
     },
     syncUI() {
@@ -1055,7 +1085,12 @@ const Hooks = {
     notify(payload) {
       if (!payload || typeof payload !== "object") return
       if (!hasNotificationAPI() || !this.enabled) return
-      if (window.Notification.permission !== "granted") return
+      if (window.Notification.permission !== "granted") {
+        this.enabled = false
+        writeNotifyPref(false)
+        this.syncUI()
+        return
+      }
 
       const title = formatNotificationTitle(payload)
       const body = typeof payload.body_preview === "string" ? payload.body_preview : ""
@@ -1078,6 +1113,9 @@ const Hooks = {
         }
       } catch (_err) {
         // Guard browsers (e.g. Android Chrome) where Notification constructor requires a ServiceWorker.
+        this.enabled = false
+        writeNotifyPref(false)
+        this.syncUI()
       }
     }
   }

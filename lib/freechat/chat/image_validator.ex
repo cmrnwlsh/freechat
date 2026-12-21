@@ -178,7 +178,7 @@ defmodule Freechat.Chat.ImageValidator do
     gct_bytes = if band(packed, 0x80) != 0, do: 3 * bsl(1, band(packed, 0x07) + 1), else: 0
 
     case rest do
-      <<_gct::binary-size(gct_bytes), blocks::binary>> ->
+      <<_gct::binary-size(^gct_bytes), blocks::binary>> ->
         scan_gif_blocks(blocks, max_dimension, max_pixels)
 
       _ ->
@@ -210,7 +210,7 @@ defmodule Freechat.Chat.ImageValidator do
     lct_bytes = if band(packed, 0x80) != 0, do: 3 * bsl(1, band(packed, 0x07) + 1), else: 0
 
     with :ok <- check_dimensions({fw, fh}, max_dim, max_px),
-         <<_lct::binary-size(lct_bytes), _lzw_min::8, subblocks::binary>> <- rest,
+         <<_lct::binary-size(^lct_bytes), _lzw_min::8, subblocks::binary>> <- rest,
          {:ok, tail} <- skip_gif_subblocks(subblocks) do
       scan_gif_blocks(tail, max_dim, max_px)
     else
@@ -225,7 +225,7 @@ defmodule Freechat.Chat.ImageValidator do
 
   defp skip_gif_subblocks(<<size::8, rest::binary>>) when size > 0 do
     case rest do
-      <<_data::binary-size(size), tail::binary>> -> skip_gif_subblocks(tail)
+      <<_data::binary-size(^size), tail::binary>> -> skip_gif_subblocks(tail)
       _ -> :error
     end
   end
@@ -425,7 +425,7 @@ defmodule Freechat.Chat.ImageValidator do
     skip = length - 2
 
     case rest do
-      <<_segment::binary-size(skip), tail::binary>> -> scan_jpeg_markers(tail)
+      <<_segment::binary-size(^skip), tail::binary>> -> scan_jpeg_markers(tail)
       _ -> {:error, :invalid_image}
     end
   end

@@ -40,48 +40,68 @@ defmodule Freechat.Accounts.Queries do
 
   @spec register_user(map()) :: {:ok, User.t(), [binary()]} | {:error, Ecto.Changeset.t()}
   def register_user(attrs) do
-    case Repo.transaction(fn ->
-           case %User{} |> User.registration_changeset(attrs) |> Repo.insert() do
-             {:ok, user} ->
-               joined_room_ids = join_default_rooms(user.id)
-               {user, joined_room_ids}
+    changeset = User.registration_changeset(%User{}, attrs)
 
-             {:error, changeset} ->
-               Repo.rollback(changeset)
-           end
-         end) do
+    if changeset.valid? do
+      insert_registered_user(changeset)
+    else
+      {:error, %{changeset | action: :insert}}
+    end
+  end
+
+  defp insert_registered_user(changeset) do
+    Repo.transaction(fn -> do_insert_registered_user(changeset) end, mode: :immediate)
+    |> case do
       {:ok, {user, joined_room_ids}} -> {:ok, user, joined_room_ids}
-      {:error, changeset} -> {:error, changeset}
+      {:error, failed_changeset} -> {:error, failed_changeset}
+    end
+  end
+
+  defp do_insert_registered_user(changeset) do
+    case Repo.insert(changeset) do
+      {:ok, user} -> {user, join_default_rooms(user.id)}
+      {:error, failed_changeset} -> Repo.rollback(failed_changeset)
     end
   end
 
   @spec update_user_password(User.t(), String.t(), map()) ::
           {:ok, User.t(), [binary()]} | {:error, Ecto.Changeset.t()}
   def update_user_password(%User{} = user, current_password, attrs) do
-    changeset =
+    verified_changeset =
       user
-      |> User.password_changeset(attrs)
+      |> User.password_changeset(attrs, hash_password: false)
       |> User.validate_current_password(current_password)
 
-    case Repo.transaction(fn ->
-           case Repo.update(changeset) do
-             {:ok, updated_user} ->
-               session_tokens =
-                 from(t in UserToken,
-                   where: t.user_id == ^updated_user.id and t.context == "session",
-                   select: t.token
-                 )
-                 |> Repo.all()
+    if verified_changeset.valid? do
+      persist_password_update(User.password_changeset(user, attrs))
+    else
+      {:error, %{verified_changeset | action: :update}}
+    end
+  end
 
-               Repo.delete_all(from t in UserToken, where: t.user_id == ^updated_user.id)
-               {updated_user, session_tokens}
-
-             {:error, failed_changeset} ->
-               Repo.rollback(failed_changeset)
-           end
-         end) do
+  defp persist_password_update(changeset) do
+    Repo.transaction(fn -> do_persist_password_update(changeset) end, mode: :immediate)
+    |> case do
       {:ok, {updated_user, session_tokens}} -> {:ok, updated_user, session_tokens}
       {:error, failed_changeset} -> {:error, failed_changeset}
+    end
+  end
+
+  defp do_persist_password_update(changeset) do
+    case Repo.update(changeset) do
+      {:ok, updated_user} ->
+        session_tokens =
+          from(t in UserToken,
+            where: t.user_id == ^updated_user.id and t.context == "session",
+            select: t.token
+          )
+          |> Repo.all()
+
+        Repo.delete_all(from t in UserToken, where: t.user_id == ^updated_user.id)
+        {updated_user, session_tokens}
+
+      {:error, failed_changeset} ->
+        Repo.rollback(failed_changeset)
     end
   end
 
@@ -138,17 +158,20 @@ defmodule Freechat.Accounts.Queries do
   end
 
   defp do_delete_user_ssh_key(user_id, key_id) do
-    Repo.transaction(fn ->
-      case Repo.get_by(UserSSHKey, id: key_id, user_id: user_id) do
-        nil ->
-          Repo.rollback(:not_found)
+    Repo.transaction(
+      fn ->
+        case Repo.get_by(UserSSHKey, id: key_id, user_id: user_id) do
+          nil ->
+            Repo.rollback(:not_found)
 
-        key ->
-          {:ok, deleted} = Repo.delete(key)
-          ensure_ssh_password_fallback(user_id)
-          deleted
-      end
-    end)
+          key ->
+            {:ok, deleted} = Repo.delete(key)
+            ensure_ssh_password_fallback(user_id)
+            deleted
+        end
+      end,
+      mode: :immediate
+    )
   end
 
   @spec update_ssh_password_enabled(term(), boolean()) ::
@@ -156,12 +179,15 @@ defmodule Freechat.Accounts.Queries do
   def update_ssh_password_enabled(user_id, enabled?) when is_boolean(enabled?) do
     case UUID.cast(user_id) do
       {:ok, valid_user_id} ->
-        Repo.transaction(fn ->
-          case Repo.get(User, valid_user_id) do
-            nil -> Repo.rollback(:not_found)
-            %User{} = user -> do_update_ssh_password_enabled(user, enabled?)
-          end
-        end)
+        Repo.transaction(
+          fn ->
+            case Repo.get(User, valid_user_id) do
+              nil -> Repo.rollback(:not_found)
+              %User{} = user -> do_update_ssh_password_enabled(user, enabled?)
+            end
+          end,
+          mode: :immediate
+        )
 
       :error ->
         {:error, :not_found}

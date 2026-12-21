@@ -47,7 +47,6 @@ defmodule Freechat.SSH.Authenticator do
   def verify_password(user_chars, pass_chars)
       when is_list(user_chars) and is_list(pass_chars) do
     case verify_password(user_chars, pass_chars, nil, :undefined) do
-      true -> true
       {true, _} -> true
       _ -> false
     end
@@ -92,9 +91,9 @@ defmodule Freechat.SSH.Authenticator do
       key = username |> String.trim() |> String.downcase()
 
       checks =
-        [{:ssh_auth, rate_limit_subject(key)}] ++
+        [{:ssh_auth_global, :global}] ++
           ip_rate_checks(peer_address, ssh_cfg) ++
-          [{:ssh_auth_global, :global}]
+          [{:ssh_auth, rate_limit_subject(key)}]
 
       case RateLimiter.check_rates(checks) do
         :ok -> authenticate_user(username, password, attempts, max_tries)

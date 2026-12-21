@@ -606,7 +606,11 @@ defmodule Freechat.SSH.Channel do
 
   defp strip_osc_controls(str) do
     for <<cp::utf8 <- str>>,
-        cp > 0x1F and (cp < 0x7F or cp > 0x9F),
+        cp > 0x1F and
+          (cp < 0x7F or cp > 0x9F) and
+          cp not in [0x061C, 0x200E, 0x200F, 0x2028, 0x2029] and
+          cp not in 0x202A..0x202E and
+          cp not in 0x2066..0x2069,
         into: "",
         do: <<cp::utf8>>
   end

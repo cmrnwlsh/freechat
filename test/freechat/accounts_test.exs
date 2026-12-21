@@ -326,8 +326,15 @@ defmodule Freechat.AccountsTest do
                  status: "Online"
                })
 
+      public_updated = %{
+        updated
+        | hashed_password: nil,
+          ssh_password_enabled: true,
+          ssh_bell_mode: :off
+      }
+
       assert_receive {:user_profile_updated, ^updated}
-      assert_receive {:from_profiles_topic, ^updated}
+      assert_receive {:from_profiles_topic, ^public_updated}
 
       # Failed validation broadcasts nothing on either topic
       :ok = PubSub.subscribe(Freechat.PubSub, Accounts.profiles_topic())

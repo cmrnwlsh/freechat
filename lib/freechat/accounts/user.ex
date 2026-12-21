@@ -71,7 +71,7 @@ defmodule Freechat.Accounts.User do
   def registration_changeset(user, attrs, opts \\ []) do
     user
     |> cast(attrs, [:username, :display_name, :password])
-    |> validate_username()
+    |> validate_username(opts)
     |> validate_display_name()
     |> validate_password(opts)
   end
@@ -145,7 +145,7 @@ defmodule Freechat.Accounts.User do
     end
   end
 
-  defp validate_username(changeset) do
+  defp validate_username(changeset, opts) do
     changeset
     |> update_change(:username, &normalize_username/1)
     |> validate_required([:username])
@@ -153,12 +153,12 @@ defmodule Freechat.Accounts.User do
     |> validate_format(:username, @username_regex,
       message: "must start with a letter or digit and use only lowercase letters, numbers, - or _"
     )
-    |> maybe_unsafe_validate_unique_username()
+    |> maybe_unsafe_validate_unique_username(opts)
     |> unique_constraint(:username)
   end
 
-  defp maybe_unsafe_validate_unique_username(changeset) do
-    if Freechat.DB.local_repo?() do
+  defp maybe_unsafe_validate_unique_username(changeset, opts) do
+    if Keyword.get(opts, :validate_unique, true) and Freechat.DB.local_repo?() do
       unsafe_validate_unique(changeset, :username, Freechat.Repo)
     else
       changeset
@@ -198,8 +198,6 @@ defmodule Freechat.Accounts.User do
 
     if cleaned == "", do: nil, else: cleaned
   end
-
-  defp sanitize_single_line(other), do: other
 
   defp validate_password(changeset, opts) do
     changeset

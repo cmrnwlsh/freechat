@@ -414,7 +414,7 @@ defmodule Freechat.E2E.Tier4RealWorldWorkflowsTest do
         assert hd(get_resp_header(resp, "content-security-policy")) =~ "default-src 'none'"
         assert hd(get_resp_header(resp, "content-security-policy")) =~ "sandbox"
         assert hd(get_resp_header(resp, "cache-control")) =~ "private"
-        assert hd(get_resp_header(resp, "cache-control")) =~ "immutable"
+        assert hd(get_resp_header(resp, "cache-control")) =~ "no-cache"
 
         [etag | _] = get_resp_header(resp, "etag")
 

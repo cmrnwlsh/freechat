@@ -132,8 +132,7 @@ defmodule Freechat.E2E.Tier1ImageSharingTest do
 
       [cache_control | _] = get_resp_header(resp, "cache-control")
       assert cache_control =~ "private"
-      assert cache_control =~ "max-age=31536000"
-      assert cache_control =~ "immutable"
+      assert cache_control =~ "no-cache"
 
       [disposition | _] = get_resp_header(resp, "content-disposition")
       assert disposition =~ "inline"

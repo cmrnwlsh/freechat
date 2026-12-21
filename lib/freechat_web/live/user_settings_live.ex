@@ -266,6 +266,7 @@ defmodule FreechatWeb.UserSettingsLive do
               type="password"
               label="Current Password"
               value={@current_password}
+              errors={Enum.map(@password_form[:current_password].errors, &translate_error/1)}
               autocomplete="current-password"
               required
             />
@@ -567,6 +568,15 @@ defmodule FreechatWeb.UserSettingsLive do
     end
   end
 
+  def handle_info(:force_self_disconnect, socket) do
+    if socket.assigns[:pending_self_disconnect] and
+         is_binary(socket.assigns[:session_live_socket_id]) do
+      FreechatWeb.Endpoint.broadcast(socket.assigns.session_live_socket_id, "disconnect", %{})
+    end
+
+    {:noreply, socket}
+  end
+
   def handle_info(_msg, socket), do: {:noreply, socket}
 
   defp save_profile(socket, user_params) do
@@ -665,10 +675,29 @@ defmodule FreechatWeb.UserSettingsLive do
 
   defp do_update_password(socket, curr, user_params) do
     user = socket.assigns.current_user
+
+    case Freechat.RateLimiter.check_rate(:web_password_update, user.id) do
+      :ok ->
+        execute_password_update(socket, user, curr, user_params)
+
+      {:error, :rate_limited} ->
+        {:noreply,
+         put_flash(
+           socket,
+           :error,
+           "Too many password change attempts. Please wait a minute and try again."
+         )}
+    end
+  end
+
+  defp execute_password_update(socket, user, curr, user_params) do
+    scope = socket.assigns.current_scope
     opts = [exclude_token: socket.assigns[:session_token]]
 
     case Accounts.update_user_password(user, curr, user_params, opts) do
       {:ok, updated_user} ->
+        Process.send_after(self(), :force_self_disconnect, 5_000)
+
         password_form =
           updated_user
           |> Accounts.change_user_password(user_params)
@@ -676,6 +705,8 @@ defmodule FreechatWeb.UserSettingsLive do
 
         {:noreply,
          socket
+         |> assign(:current_user, updated_user)
+         |> assign(:current_scope, %{scope | user: updated_user})
          |> assign(:current_password, curr)
          |> assign(:pending_self_disconnect, true)
          |> assign(:trigger_submit, true)
@@ -698,8 +729,6 @@ defmodule FreechatWeb.UserSettingsLive do
         end
       end)
   end
-
-  defp valid_profile_params?(_params), do: false
 
   defp valid_utf8_params?(value) when is_binary(value), do: String.valid?(value)
 

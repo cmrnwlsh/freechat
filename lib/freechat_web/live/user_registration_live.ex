@@ -135,10 +135,12 @@ defmodule FreechatWeb.UserRegistrationLive do
   @impl true
   def handle_event("validate", %{"user" => user_params} = params, socket)
       when is_map(user_params) do
-    if valid_utf8_params?(user_params) do
+    if socket.assigns.registration_enabled and valid_utf8_params?(user_params) do
       changeset =
         %User{}
-        |> Accounts.change_user_registration(user_params)
+        |> Accounts.change_user_registration(user_params,
+          validate_unique: not socket.assigns.invite_required
+        )
         |> Map.put(:action, :validate)
 
       invite_code = safe_utf8_string(Map.get(params, "invite_code"), socket.assigns.invite_code)

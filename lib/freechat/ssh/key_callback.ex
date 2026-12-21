@@ -23,7 +23,7 @@ defmodule Freechat.SSH.KeyCallback do
       {:ok, username} ->
         subject = username |> User.normalize_username() |> rate_limit_subject()
 
-        case RateLimiter.check_rates([{:ssh_pubkey, subject}, {:ssh_pubkey_global, :global}]) do
+        case RateLimiter.check_rates([{:ssh_pubkey_global, :global}, {:ssh_pubkey, subject}]) do
           :ok -> Accounts.authenticate_ssh_public_key(username, public_key)
           {:error, :rate_limited} -> false
         end

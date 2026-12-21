@@ -77,9 +77,9 @@ defmodule Freechat.Accounts do
   @doc """
   Returns an `%Ecto.Changeset{}` for tracking user registration changes.
   """
-  @spec change_user_registration(User.t(), map()) :: Ecto.Changeset.t()
-  def change_user_registration(%User{} = user \\ %User{}, attrs \\ %{}) do
-    User.registration_changeset(user, attrs, hash_password: false)
+  @spec change_user_registration(User.t(), map(), keyword()) :: Ecto.Changeset.t()
+  def change_user_registration(%User{} = user \\ %User{}, attrs \\ %{}, opts \\ []) do
+    User.registration_changeset(user, attrs, Keyword.put_new(opts, :hash_password, false))
   end
 
   @doc """
@@ -123,6 +123,7 @@ defmodule Freechat.Accounts do
       {:ok, %User{} = updated_user, revoked_tokens} ->
         exclude_token = Keyword.get(opts, :exclude_token)
         disconnect_revoked_sessions(revoked_tokens, exclude_token)
+        broadcast_disconnect_ssh(updated_user.id)
         {:ok, updated_user}
 
       error ->
@@ -187,7 +188,14 @@ defmodule Freechat.Accounts do
   @spec delete_user_ssh_key(Scope.t(), term()) ::
           {:ok, UserSSHKey.t()} | {:error, :not_found}
   def delete_user_ssh_key(%Scope{user: %User{id: user_id}}, key_id) when is_binary(key_id) do
-    DB.write(Queries, :delete_user_ssh_key, [user_id, key_id])
+    case DB.write(Queries, :delete_user_ssh_key, [user_id, key_id]) do
+      {:ok, %UserSSHKey{}} = ok ->
+        broadcast_disconnect_ssh(user_id)
+        ok
+
+      error ->
+        error
+    end
   end
 
   def delete_user_ssh_key(%Scope{}, _), do: {:error, :not_found}
@@ -200,7 +208,14 @@ defmodule Freechat.Accounts do
           {:ok, User.t()} | {:error, :not_found | :requires_ssh_key | Ecto.Changeset.t()}
   def update_ssh_password_enabled(%Scope{user: %User{id: user_id}}, enabled?)
       when is_boolean(enabled?) do
-    DB.write(Queries, :update_ssh_password_enabled, [user_id, enabled?])
+    case DB.write(Queries, :update_ssh_password_enabled, [user_id, enabled?]) do
+      {:ok, %User{}} = ok when not enabled? ->
+        broadcast_disconnect_ssh(user_id)
+        ok
+
+      other ->
+        other
+    end
   end
 
   @doc """
@@ -308,8 +323,14 @@ defmodule Freechat.Accounts do
     _, _ -> false
   end
 
+  defp broadcast_disconnect_ssh(user_id) do
+    PubSub.broadcast(@pubsub, user_rooms_topic(user_id), {:disconnect_ssh_sessions, user_id})
+    :ok
+  end
+
   defp broadcast_profile_updated(%User{id: user_id} = user) do
-    PubSub.broadcast(@pubsub, @profiles_topic, {:user_profile_updated, user})
+    public_user = %{user | hashed_password: nil, ssh_password_enabled: true, ssh_bell_mode: :off}
+    PubSub.broadcast(@pubsub, @profiles_topic, {:user_profile_updated, public_user})
     PubSub.broadcast(@pubsub, user_rooms_topic(user_id), {:user_profile_updated, user})
     :ok
   end

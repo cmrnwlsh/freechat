@@ -531,18 +531,28 @@ defmodule Freechat.TUI.Timeline do
     |> Enum.flat_map(&style_inline_segment(&1, current_username))
   end
 
-  defp style_inline_segment("`" <> _ = seg, _current_username) do
-    code = String.trim(seg, "`")
-    [Span.new(code, style: %Style{fg: :green})]
+  defp style_inline_segment("`" <> _ = seg, _current_username)
+       when byte_size(seg) >= 3 do
+    if String.ends_with?(seg, "`") do
+      code = String.slice(seg, 1, String.length(seg) - 2)
+      [Span.new(code, style: %Style{fg: :green})]
+    else
+      [Span.new(seg, style: %Style{fg: :white})]
+    end
   end
 
-  defp style_inline_segment("**" <> _ = seg, _current_username) do
-    inner = seg |> String.trim_leading("**") |> String.trim_trailing("**")
-    [Span.new(inner, style: %Style{fg: :white, modifiers: [:bold]})]
+  defp style_inline_segment("**" <> _ = seg, _current_username)
+       when byte_size(seg) >= 5 do
+    if String.ends_with?(seg, "**") do
+      inner = String.slice(seg, 2, String.length(seg) - 4)
+      [Span.new(inner, style: %Style{fg: :white, modifiers: [:bold]})]
+    else
+      [Span.new(seg, style: %Style{fg: :white})]
+    end
   end
 
   defp style_inline_segment(seg, current_username) do
-    case Regex.run(~r/^(.*)(@[a-z0-9][a-z0-9_-]{1,23})$/i, seg) do
+    case Regex.run(~r/^(.*(?:^|[^a-zA-Z0-9_-]))(@[a-z0-9][a-z0-9_-]{1,23})$/i, seg) do
       [_, prefix, mention] ->
         mention_color =
           if String.downcase(String.trim_leading(mention, "@")) == current_username,
