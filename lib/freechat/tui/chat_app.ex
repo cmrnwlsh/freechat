@@ -212,6 +212,11 @@ defmodule Freechat.TUI.ChatApp do
     {:noreply, %{state | image_cache: cache, pending_image_ids: pending}}
   end
 
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
+    {cache, pending} = apply_image_cache_down(state, ref, reason)
+    {:noreply, %{state | image_cache: cache, pending_image_ids: pending}}
+  end
+
   def handle_info({:ssh_font_size, font_size}, state) do
     next_font = normalize_font_size(font_size)
 
@@ -2164,6 +2169,29 @@ defmodule Freechat.TUI.ChatApp do
   end
 
   defp apply_image_cache_result(state, _attachment_id, _generation, _result) do
+    {state.image_cache, state.pending_image_ids}
+  end
+
+  defp apply_image_cache_down(%{image_cache: %ImageCache{} = image_cache} = state, ref, reason) do
+    case ImageCache.handle_down(image_cache, ref, reason) do
+      {:ok, attachment_id, cache} ->
+        cache =
+          if attachment_present_in_room?(state, attachment_id) do
+            cache
+          else
+            ImageCache.delete_many(cache, [attachment_id])
+          end
+
+        cache
+        |> maybe_retry_lightbox_image(state)
+        |> drain_pending_images(state.pending_image_ids, state)
+
+      :ignored ->
+        {image_cache, state.pending_image_ids}
+    end
+  end
+
+  defp apply_image_cache_down(state, _ref, _reason) do
     {state.image_cache, state.pending_image_ids}
   end
 

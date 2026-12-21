@@ -487,6 +487,75 @@ defmodule Freechat.SSH.ChannelTest do
       assert Channel.terminate(:normal, state) == :ok
     end
 
+    test "trailing bare Esc batched with prior input arms 50ms timeout and empty frames keep it armed" do
+      {:ok, state} = Channel.init(fake_channel_opts())
+      {:ok, state} = Channel.handle_msg({:ssh_channel_up, 14, :conn}, state)
+
+      {:ok, state} =
+        Channel.handle_ssh_msg(
+          {:ssh_cm, :conn, {:pty, 14, true, {~c"xterm-256color", 80, 24, 0, 0, []}}},
+          state
+        )
+
+      {:ok, state} = Channel.handle_ssh_msg({:ssh_cm, :conn, {:shell, 14, true}}, state)
+
+      # <<"a", 0x1B>> dispatches "a" immediately AND arms esc_timer; timeout emits "esc" and resets parser
+      {:ok, state} =
+        Channel.handle_ssh_msg({:ssh_cm, :conn, {:data, 14, 0, <<"a", 0x1B>>}}, state)
+
+      assert_receive {:ex_ratatui_event, %Event.Key{code: "a", modifiers: [], kind: "press"}}
+      assert is_reference(state.esc_timer)
+      assert_receive :esc_timeout, 250
+
+      {:ok, state} = Channel.handle_msg(:esc_timeout, state)
+      assert state.esc_timer == nil
+      assert_receive {:ex_ratatui_event, %Event.Key{code: "esc", modifiers: [], kind: "press"}}
+
+      # Parser was reset on timeout, so "b" arrives as plain "b", not Alt+b
+      {:ok, state} = Channel.handle_ssh_msg({:ssh_cm, :conn, {:data, 14, 0, "b"}}, state)
+      assert_receive {:ex_ratatui_event, %Event.Key{code: "b", modifiers: [], kind: "press"}}
+
+      # <<"\e[A", 0x1B>> dispatches "up" immediately AND arms esc_timer
+      {:ok, state} =
+        Channel.handle_ssh_msg({:ssh_cm, :conn, {:data, 14, 0, <<"\e[A", 0x1B>>}}, state)
+
+      assert_receive {:ex_ratatui_event, %Event.Key{code: "up", modifiers: [], kind: "press"}}
+      assert is_reference(state.esc_timer)
+      assert_receive :esc_timeout, 250
+
+      {:ok, state} = Channel.handle_msg(:esc_timeout, state)
+      assert state.esc_timer == nil
+      assert_receive {:ex_ratatui_event, %Event.Key{code: "esc", modifiers: [], kind: "press"}}
+
+      # <<"a", 0x1B>> followed by "[A" cancels esc_timer and produces "up" without synthetic "esc"
+      {:ok, state} =
+        Channel.handle_ssh_msg({:ssh_cm, :conn, {:data, 14, 0, <<"a", 0x1B>>}}, state)
+
+      assert_receive {:ex_ratatui_event, %Event.Key{code: "a", modifiers: [], kind: "press"}}
+      assert is_reference(state.esc_timer)
+
+      {:ok, state} = Channel.handle_ssh_msg({:ssh_cm, :conn, {:data, 14, 0, "[A"}}, state)
+      assert state.esc_timer == nil
+      assert_receive {:ex_ratatui_event, %Event.Key{code: "up", modifiers: [], kind: "press"}}
+      refute_receive :esc_timeout, 120
+
+      # Empty data frame does NOT cancel a pending esc_timer
+      {:ok, state} = Channel.handle_ssh_msg({:ssh_cm, :conn, {:data, 14, 0, <<0x1B>>}}, state)
+      esc_ref = state.esc_timer
+      assert is_reference(esc_ref)
+
+      {:ok, state} = Channel.handle_ssh_msg({:ssh_cm, :conn, {:data, 14, 0, <<>>}}, state)
+      assert state.esc_timer == esc_ref
+      assert_receive :esc_timeout, 250
+
+      {:ok, state} = Channel.handle_msg(:esc_timeout, state)
+      assert state.esc_timer == nil
+      assert_receive {:ex_ratatui_event, %Event.Key{code: "esc", modifiers: [], kind: "press"}}
+
+      {:stop, 14, state} = Channel.handle_msg({:EXIT, self(), :normal}, state)
+      assert Channel.terminate(:normal, state) == :ok
+    end
+
     test "window_change resizes session, updates pixel font size, and handles misc SSH messages" do
       {:ok, state} = Channel.init(fake_channel_opts(image_protocol: :kitty))
       {:ok, state} = Channel.handle_msg({:ssh_channel_up, 5, :conn}, state)
