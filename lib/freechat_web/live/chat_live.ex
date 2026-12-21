@@ -1173,6 +1173,9 @@ defmodule FreechatWeb.ChatLive do
   defp send_error_message(:dimensions_too_large),
     do: "Image dimensions are too large (max 4096×4096 pixels)."
 
+  defp send_error_message(:too_many_frames),
+    do: "Animated image has too many frames (max 300)."
+
   defp send_error_message(:invalid_image),
     do: "The uploaded file is not a valid or readable image."
 

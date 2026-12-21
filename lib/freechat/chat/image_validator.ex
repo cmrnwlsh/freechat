@@ -7,9 +7,15 @@ defmodule Freechat.Chat.ImageValidator do
 
   import Bitwise
 
+  alias Freechat.Chat.ImageSanitizer
+
   @default_max_bytes 5_000_000
   @default_max_dimension 4096
   @default_max_pixels 16_777_216
+  @default_max_frames 300
+  @default_max_total_pixels 67_108_864
+  @max_jpeg_header_segments 512
+  @max_container_blocks 4096
 
   @png_signature <<137, 80, 78, 71, 13, 10, 26, 10>>
   @jpeg_sof_markers [
@@ -27,13 +33,14 @@ defmodule Freechat.Chat.ImageValidator do
     0xCE,
     0xCF
   ]
-  @jpeg_standalone_markers [0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8]
+  @jpeg_standalone_markers [0x01]
 
   @type error_reason ::
           :empty
           | :too_large
           | :unsupported_format
           | :dimensions_too_large
+          | :too_many_frames
           | :invalid_image
 
   @type metadata :: %{
@@ -53,6 +60,9 @@ defmodule Freechat.Chat.ImageValidator do
       `Application.get_env(:freechat, :max_image_upload_bytes, 5_000_000)`).
     * `:max_dimension` - maximum allowed width or height in pixels (defaults to `4096`).
     * `:max_pixels` - maximum allowed `width * height` pixel count (defaults to `16_777_216`).
+    * `:max_frames` - maximum allowed animation frame count (defaults to `300`).
+    * `:max_total_pixels` - maximum allowed cumulative pixel count across animation
+      frames (defaults to `max(67_108_864, max_pixels)`).
   """
   @spec validate(binary(), keyword()) :: {:ok, metadata()} | {:error, error_reason()}
   def validate(bytes, opts \\ [])
@@ -68,16 +78,32 @@ defmodule Freechat.Chat.ImageValidator do
 
   def validate(_bytes, _opts), do: {:error, :invalid_image}
 
+  @doc """
+  Validates raw image `bytes`, strips metadata via `ImageSanitizer`, verifies the
+  sanitized output decodes cleanly, and returns `{:ok, sanitized_bytes, metadata}`.
+
+  Accepts all options of `validate/2` plus `:preserve_orientation` (default `true`).
+  """
+  @spec validate_and_sanitize(binary(), keyword()) ::
+          {:ok, binary(), metadata()} | {:error, error_reason()}
+  def validate_and_sanitize(bytes, opts \\ [])
+  def validate_and_sanitize(<<>>, _opts), do: {:error, :empty}
+
+  def validate_and_sanitize(bytes, opts) when is_binary(bytes) and is_list(opts) do
+    if Keyword.keyword?(opts) do
+      do_validate_and_sanitize(bytes, opts)
+    else
+      {:error, :invalid_image}
+    end
+  end
+
+  def validate_and_sanitize(_bytes, _opts), do: {:error, :invalid_image}
+
   defp do_validate(bytes, opts) do
-    with {:ok, {max_bytes, max_dimension, max_pixels}} <- resolve_limits(opts),
-         :ok <- check_byte_size(bytes, max_bytes),
-         {:ok, content_type} <- detect_format(bytes),
-         {:ok, header_dims} <- parse_header_dimensions(content_type, bytes),
-         :ok <- check_dimensions(header_dims, max_dimension, max_pixels),
-         :ok <- check_gif_frames(content_type, bytes, max_dimension, max_pixels),
-         :ok <- check_webp_chunks(content_type, bytes, max_dimension, max_pixels),
+    with {:ok, limits} <- resolve_limits(opts),
+         {:ok, content_type} <- run_predecode_checks(bytes, limits),
          {:ok, decoded_dims} <- decode_dimensions(bytes),
-         :ok <- check_dimensions(decoded_dims, max_dimension, max_pixels) do
+         :ok <- check_dimensions(decoded_dims, limits.max_dimension, limits.max_pixels) do
       {width, height} = decoded_dims
 
       {:ok,
@@ -91,11 +117,60 @@ defmodule Freechat.Chat.ImageValidator do
     end
   end
 
+  defp do_validate_and_sanitize(bytes, opts) do
+    preserve_orientation = Keyword.get(opts, :preserve_orientation, true)
+
+    with {:ok, limits} <- resolve_limits(opts),
+         {:ok, content_type} <- run_predecode_checks(bytes, limits),
+         {:ok, sanitized} <-
+           ImageSanitizer.strip_metadata(content_type, bytes,
+             preserve_orientation: preserve_orientation
+           ),
+         :ok <- check_byte_size(sanitized, limits.max_bytes),
+         {:ok, decoded_dims} <- decode_dimensions(sanitized),
+         :ok <- check_dimensions(decoded_dims, limits.max_dimension, limits.max_pixels) do
+      {width, height} = decoded_dims
+
+      {:ok, sanitized,
+       %{
+         content_type: content_type,
+         byte_size: byte_size(sanitized),
+         width: width,
+         height: height,
+         sha256: sha256_hex(sanitized)
+       }}
+    end
+  end
+
+  defp run_predecode_checks(bytes, limits) do
+    with :ok <- check_byte_size(bytes, limits.max_bytes),
+         {:ok, content_type} <- detect_format(bytes),
+         {:ok, header_dims} <- parse_header_dimensions(content_type, bytes, limits),
+         :ok <- check_dimensions(header_dims, limits.max_dimension, limits.max_pixels),
+         :ok <- check_container_frames(content_type, bytes, limits) do
+      {:ok, content_type}
+    end
+  end
+
   defp resolve_limits(opts) do
     with {:ok, max_bytes} <- resolve_max_bytes(opts),
          {:ok, max_dimension} <- resolve_pos_int_opt(opts, :max_dimension, @default_max_dimension),
-         {:ok, max_pixels} <- resolve_pos_int_opt(opts, :max_pixels, @default_max_pixels) do
-      {:ok, {max_bytes, max_dimension, max_pixels}}
+         {:ok, max_pixels} <- resolve_pos_int_opt(opts, :max_pixels, @default_max_pixels),
+         {:ok, max_frames} <- resolve_pos_int_opt(opts, :max_frames, @default_max_frames),
+         {:ok, max_total_pixels} <-
+           resolve_pos_int_opt(
+             opts,
+             :max_total_pixels,
+             max(@default_max_total_pixels, max_pixels)
+           ) do
+      {:ok,
+       %{
+         max_bytes: max_bytes,
+         max_dimension: max_dimension,
+         max_pixels: max_pixels,
+         max_frames: max_frames,
+         max_total_pixels: max_total_pixels
+       }}
     end
   end
 
@@ -145,10 +220,17 @@ defmodule Freechat.Chat.ImageValidator do
   defp detect_format(<<"RIFF", _size::32-little, "WEBP", _rest::binary>>), do: {:ok, "image/webp"}
   defp detect_format(_bytes), do: {:error, :unsupported_format}
 
-  defp parse_header_dimensions("image/png", bytes), do: parse_png_dimensions(bytes)
-  defp parse_header_dimensions("image/gif", bytes), do: parse_gif_dimensions(bytes)
-  defp parse_header_dimensions("image/webp", bytes), do: parse_webp_dimensions(bytes)
-  defp parse_header_dimensions("image/jpeg", bytes), do: parse_jpeg_dimensions(bytes)
+  defp parse_header_dimensions("image/png", bytes, _limits), do: parse_png_dimensions(bytes)
+  defp parse_header_dimensions("image/gif", bytes, _limits), do: parse_gif_dimensions(bytes)
+  defp parse_header_dimensions("image/webp", bytes, _limits), do: parse_webp_dimensions(bytes)
+
+  defp parse_header_dimensions("image/jpeg", bytes, limits),
+    do: parse_and_check_jpeg(bytes, limits.max_dimension, limits.max_pixels)
+
+  defp check_container_frames("image/png", bytes, limits), do: check_png_chunks(bytes, limits)
+  defp check_container_frames("image/gif", bytes, limits), do: check_gif_frames(bytes, limits)
+  defp check_container_frames("image/webp", bytes, limits), do: check_webp_chunks(bytes, limits)
+  defp check_container_frames(_content_type, _bytes, _limits), do: :ok
 
   defp parse_png_dimensions(
          <<@png_signature, 13::32-big, "IHDR", width::32-big, height::32-big, _rest::binary>>
@@ -158,6 +240,64 @@ defmodule Freechat.Chat.ImageValidator do
   end
 
   defp parse_png_dimensions(_bytes), do: {:error, :invalid_image}
+
+  defp check_png_chunks(<<@png_signature, rest::binary>>, limits) do
+    scan_png_chunks(rest, limits, {0, 0, 0})
+  end
+
+  defp check_png_chunks(_bytes, _limits), do: {:error, :invalid_image}
+
+  defp scan_png_chunks(_rest, _limits, {_frames, _total_px, count})
+       when count >= @max_container_blocks do
+    {:error, :invalid_image}
+  end
+
+  defp scan_png_chunks(<<length::32-big, type::4-binary, rest::binary>>, limits, state)
+       when byte_size(rest) >= length + 4 do
+    data = binary_part(rest, 0, length)
+    next_offset = length + 4
+    tail = binary_part(rest, next_offset, byte_size(rest) - next_offset)
+
+    if type == "IEND" do
+      if length == 0, do: :ok, else: {:error, :invalid_image}
+    else
+      with {:ok, next_state} <- validate_png_chunk(type, length, data, limits, state) do
+        scan_png_chunks(tail, limits, next_state)
+      end
+    end
+  end
+
+  defp scan_png_chunks(_rest, _limits, _state), do: {:error, :invalid_image}
+
+  defp validate_png_chunk("acTL", 8, <<num_frames::32-big, _plays::32-big>>, limits, state) do
+    {frames, total_px, count} = state
+
+    cond do
+      num_frames == 0 -> {:error, :invalid_image}
+      num_frames > limits.max_frames -> {:error, :too_many_frames}
+      true -> {:ok, {frames, total_px, count + 1}}
+    end
+  end
+
+  defp validate_png_chunk("acTL", _length, _data, _limits, _state), do: {:error, :invalid_image}
+
+  defp validate_png_chunk(
+         "fcTL",
+         26,
+         <<_seq::32-big, fw::32-big, fh::32-big, _rest::binary>>,
+         limits,
+         {frames, total_px, count}
+       ) do
+    with :ok <- check_frame_budget({fw, fh}, frames + 1, total_px, limits) do
+      {:ok, {frames + 1, total_px + fw * fh, count + 1}}
+    end
+  end
+
+  defp validate_png_chunk("fcTL", _length, _data, _limits, _state), do: {:error, :invalid_image}
+
+  defp validate_png_chunk(_type, _length, _data, _limits, {frames, total_px, count}) do
+    {:ok, {frames, total_px, count + 1}}
+  end
 
   defp parse_gif_dimensions(
          <<"GIF", version::2-binary, "a", width::16-little, height::16-little, _rest::binary>>
@@ -169,34 +309,39 @@ defmodule Freechat.Chat.ImageValidator do
   defp parse_gif_dimensions(_bytes), do: {:error, :invalid_image}
 
   defp check_gif_frames(
-         "image/gif",
          <<"GIF", _ver::2-binary, "a", _w::16-little, _h::16-little, packed::8, _bg::8,
            _aspect::8, rest::binary>>,
-         max_dimension,
-         max_pixels
+         limits
        ) do
     gct_bytes = if band(packed, 0x80) != 0, do: 3 * bsl(1, band(packed, 0x07) + 1), else: 0
 
     case rest do
       <<_gct::binary-size(^gct_bytes), blocks::binary>> ->
-        scan_gif_blocks(blocks, max_dimension, max_pixels)
+        scan_gif_blocks(blocks, limits, {0, 0, 0})
 
       _ ->
         {:error, :invalid_image}
     end
   end
 
-  defp check_gif_frames("image/gif", _bytes, _max_dimension, _max_pixels),
-    do: {:error, :invalid_image}
+  defp check_gif_frames(_bytes, _limits), do: {:error, :invalid_image}
 
-  defp check_gif_frames(_content_type, _bytes, _max_dimension, _max_pixels), do: :ok
+  defp scan_gif_blocks(<<0x3B, _rest::binary>>, _limits, {frames, _total_px, _count}) do
+    if frames >= 1, do: :ok, else: {:error, :invalid_image}
+  end
 
-  defp scan_gif_blocks(<<0x3B, _rest::binary>>, _max_dim, _max_px), do: :ok
-  defp scan_gif_blocks(<<>>, _max_dim, _max_px), do: :ok
+  defp scan_gif_blocks(<<>>, _limits, {frames, _total_px, _count}) do
+    if frames >= 1, do: :ok, else: {:error, :invalid_image}
+  end
 
-  defp scan_gif_blocks(<<0x21, _label::8, rest::binary>>, max_dim, max_px) do
+  defp scan_gif_blocks(_rest, _limits, {_frames, _total_px, count})
+       when count >= @max_container_blocks do
+    {:error, :invalid_image}
+  end
+
+  defp scan_gif_blocks(<<0x21, _label::8, rest::binary>>, limits, {frames, total_px, count}) do
     case skip_gif_subblocks(rest) do
-      {:ok, tail} -> scan_gif_blocks(tail, max_dim, max_px)
+      {:ok, tail} -> scan_gif_blocks(tail, limits, {frames, total_px, count + 1})
       :error -> {:error, :invalid_image}
     end
   end
@@ -204,22 +349,22 @@ defmodule Freechat.Chat.ImageValidator do
   defp scan_gif_blocks(
          <<0x2C, _left::16-little, _top::16-little, fw::16-little, fh::16-little, packed::8,
            rest::binary>>,
-         max_dim,
-         max_px
+         limits,
+         {frames, total_px, count}
        ) do
     lct_bytes = if band(packed, 0x80) != 0, do: 3 * bsl(1, band(packed, 0x07) + 1), else: 0
 
-    with :ok <- check_dimensions({fw, fh}, max_dim, max_px),
+    with :ok <- check_frame_budget({fw, fh}, frames + 1, total_px, limits),
          <<_lct::binary-size(^lct_bytes), _lzw_min::8, subblocks::binary>> <- rest,
          {:ok, tail} <- skip_gif_subblocks(subblocks) do
-      scan_gif_blocks(tail, max_dim, max_px)
+      scan_gif_blocks(tail, limits, {frames + 1, total_px + fw * fh, count + 1})
     else
       {:error, _reason} = err -> err
       _ -> {:error, :invalid_image}
     end
   end
 
-  defp scan_gif_blocks(_rest, _max_dim, _max_px), do: {:error, :invalid_image}
+  defp scan_gif_blocks(_rest, _limits, _state), do: {:error, :invalid_image}
 
   defp skip_gif_subblocks(<<0, tail::binary>>), do: {:ok, tail}
 
@@ -265,35 +410,36 @@ defmodule Freechat.Chat.ImageValidator do
 
   defp parse_webp_chunks(_chunks), do: {:error, :invalid_image}
 
-  defp check_webp_chunks(
-         "image/webp",
-         <<"RIFF", _size::32-little, "WEBP", chunks::binary>>,
-         max_dimension,
-         max_pixels
-       ) do
-    scan_webp_chunks(chunks, max_dimension, max_pixels, 0)
-  end
-
-  defp check_webp_chunks("image/webp", _bytes, _max_dimension, _max_pixels),
-    do: {:error, :invalid_image}
-
-  defp check_webp_chunks(_content_type, _bytes, _max_dimension, _max_pixels), do: :ok
-
-  defp scan_webp_chunks(<<>>, _max_dim, _max_px, _depth), do: :ok
-
-  defp scan_webp_chunks(
-         <<fourcc::4-binary, chunk_size::32-little, rest::binary>>,
-         max_dim,
-         max_px,
-         depth
-       ) do
-    with {:ok, payload, tail} <- extract_riff_chunk(rest, chunk_size),
-         :ok <- validate_webp_chunk(fourcc, chunk_size, payload, max_dim, max_px, depth) do
-      scan_webp_chunks(tail, max_dim, max_px, depth)
+  defp check_webp_chunks(<<"RIFF", _size::32-little, "WEBP", chunks::binary>>, limits) do
+    case scan_webp_chunks(chunks, limits, 0, {0, 0, 0}) do
+      {:ok, _state} -> :ok
+      {:error, _reason} = err -> err
     end
   end
 
-  defp scan_webp_chunks(_trailing_garbage, _max_dim, _max_px, _depth),
+  defp check_webp_chunks(_bytes, _limits), do: {:error, :invalid_image}
+
+  defp scan_webp_chunks(<<>>, _limits, _depth, state), do: {:ok, state}
+
+  defp scan_webp_chunks(_rest, _limits, _depth, {_frames, _total_px, count})
+       when count >= @max_container_blocks do
+    {:error, :invalid_image}
+  end
+
+  defp scan_webp_chunks(
+         <<fourcc::4-binary, chunk_size::32-little, rest::binary>>,
+         limits,
+         depth,
+         state
+       ) do
+    with {:ok, payload, tail} <- extract_riff_chunk(rest, chunk_size),
+         {:ok, next_state} <-
+           validate_webp_chunk(fourcc, chunk_size, payload, limits, depth, state) do
+      scan_webp_chunks(tail, limits, depth, next_state)
+    end
+  end
+
+  defp scan_webp_chunks(_trailing_garbage, _limits, _depth, _state),
     do: {:error, :invalid_image}
 
   defp extract_riff_chunk(rest, chunk_size) when byte_size(rest) < chunk_size do
@@ -316,40 +462,47 @@ defmodule Freechat.Chat.ImageValidator do
     end
   end
 
-  defp validate_webp_chunk("VP8 ", chunk_size, payload, max_dim, max_px, _depth)
+  defp validate_webp_chunk("VP8 ", chunk_size, payload, limits, _depth, {frames, total_px, count})
        when chunk_size >= 10 do
-    case parse_vp8_payload(payload) do
-      {:ok, dims} -> check_dimensions(dims, max_dim, max_px)
-      {:error, reason} -> {:error, reason}
+    with {:ok, dims} <- parse_vp8_payload(payload),
+         :ok <- check_dimensions(dims, limits.max_dimension, limits.max_pixels) do
+      {:ok, {frames, total_px, count + 1}}
     end
   end
 
-  defp validate_webp_chunk("VP8 ", _chunk_size, _payload, _max_dim, _max_px, _depth),
+  defp validate_webp_chunk("VP8 ", _chunk_size, _payload, _limits, _depth, _state),
     do: {:error, :invalid_image}
 
-  defp validate_webp_chunk("VP8L", chunk_size, payload, max_dim, max_px, _depth)
+  defp validate_webp_chunk("VP8L", chunk_size, payload, limits, _depth, {frames, total_px, count})
        when chunk_size >= 5 do
-    case parse_vp8l_payload(payload) do
-      {:ok, dims} -> check_dimensions(dims, max_dim, max_px)
-      {:error, reason} -> {:error, reason}
+    with {:ok, dims} <- parse_vp8l_payload(payload),
+         :ok <- check_dimensions(dims, limits.max_dimension, limits.max_pixels) do
+      {:ok, {frames, total_px, count + 1}}
     end
   end
 
-  defp validate_webp_chunk("VP8L", _chunk_size, _payload, _max_dim, _max_px, _depth),
+  defp validate_webp_chunk("VP8L", _chunk_size, _payload, _limits, _depth, _state),
     do: {:error, :invalid_image}
 
   defp validate_webp_chunk(
          "VP8X",
          10,
          <<_flags::32-little, width_m1::24-little, height_m1::24-little>>,
-         max_dim,
-         max_px,
-         0
+         limits,
+         0,
+         {frames, total_px, count}
        ) do
-    check_dimensions({width_m1 + 1, height_m1 + 1}, max_dim, max_px)
+    with :ok <-
+           check_dimensions(
+             {width_m1 + 1, height_m1 + 1},
+             limits.max_dimension,
+             limits.max_pixels
+           ) do
+      {:ok, {frames, total_px, count + 1}}
+    end
   end
 
-  defp validate_webp_chunk("VP8X", _chunk_size, _payload, _max_dim, _max_px, _depth),
+  defp validate_webp_chunk("VP8X", _chunk_size, _payload, _limits, _depth, _state),
     do: {:error, :invalid_image}
 
   defp validate_webp_chunk(
@@ -357,21 +510,31 @@ defmodule Freechat.Chat.ImageValidator do
          chunk_size,
          <<_x::24-little, _y::24-little, w_m1::24-little, h_m1::24-little, _dur::24-little,
            _flags::8, subchunks::binary>>,
-         max_dim,
-         max_px,
-         0
+         limits,
+         0,
+         {frames, total_px, count}
        )
        when chunk_size >= 16 do
-    case check_dimensions({w_m1 + 1, h_m1 + 1}, max_dim, max_px) do
-      :ok -> scan_webp_chunks(subchunks, max_dim, max_px, 1)
-      {:error, reason} -> {:error, reason}
+    fw = w_m1 + 1
+    fh = h_m1 + 1
+
+    with :ok <- check_frame_budget({fw, fh}, frames + 1, total_px, limits) do
+      scan_webp_chunks(subchunks, limits, 1, {frames + 1, total_px + fw * fh, count + 1})
     end
   end
 
-  defp validate_webp_chunk("ANMF", _chunk_size, _payload, _max_dim, _max_px, _depth),
+  defp validate_webp_chunk("ANMF", _chunk_size, _payload, _limits, _depth, _state),
     do: {:error, :invalid_image}
 
-  defp validate_webp_chunk(_fourcc, _chunk_size, _payload, _max_dim, _max_px, _depth), do: :ok
+  defp validate_webp_chunk(
+         _fourcc,
+         _chunk_size,
+         _payload,
+         _limits,
+         _depth,
+         {frames, total_px, count}
+       ),
+       do: {:ok, {frames, total_px, count + 1}}
 
   defp parse_vp8l_payload(<<0x2F, bits::32-little, _rest::binary>>)
        when bsr(bits, 29) == 0 do
@@ -394,43 +557,109 @@ defmodule Freechat.Chat.ImageValidator do
 
   defp parse_vp8_payload(_payload), do: {:error, :invalid_image}
 
-  defp parse_jpeg_dimensions(<<0xFF, 0xD8, rest::binary>>), do: scan_jpeg_markers(rest)
-  defp parse_jpeg_dimensions(_bytes), do: {:error, :invalid_image}
+  defp parse_and_check_jpeg(<<0xFF, 0xD8, rest::binary>>, max_dim, max_px) do
+    scan_jpeg_markers(rest, max_dim, max_px, nil, 0)
+  end
 
-  defp scan_jpeg_markers(<<0xFF, rest::binary>>), do: scan_jpeg_after_ff(rest)
-  defp scan_jpeg_markers(_rest), do: {:error, :invalid_image}
+  defp parse_and_check_jpeg(_bytes, _max_dim, _max_px), do: {:error, :invalid_image}
 
-  defp scan_jpeg_after_ff(<<0xFF, rest::binary>>), do: scan_jpeg_after_ff(rest)
-
-  defp scan_jpeg_after_ff(<<marker, _rest::binary>>) when marker in [0x00, 0xD9, 0xDA] do
+  defp scan_jpeg_markers(_rest, _max_dim, _max_px, _sof_dims, segments)
+       when segments >= @max_jpeg_header_segments do
     {:error, :invalid_image}
   end
 
-  defp scan_jpeg_after_ff(<<marker, rest::binary>>) when marker in @jpeg_standalone_markers do
-    scan_jpeg_markers(rest)
+  defp scan_jpeg_markers(<<0xFF, rest::binary>>, max_dim, max_px, sof_dims, segments) do
+    scan_jpeg_after_ff(rest, max_dim, max_px, sof_dims, segments)
+  end
+
+  defp scan_jpeg_markers(_rest, _max_dim, _max_px, _sof_dims, _segments),
+    do: {:error, :invalid_image}
+
+  defp scan_jpeg_after_ff(<<0xFF, rest::binary>>, max_dim, max_px, sof_dims, segments) do
+    scan_jpeg_after_ff(rest, max_dim, max_px, sof_dims, segments)
+  end
+
+  defp scan_jpeg_after_ff(<<0xDA, length::16-big, rest::binary>>, _max_dim, _max_px, sof_dims, _)
+       when not is_nil(sof_dims) and length >= 6 and byte_size(rest) > length - 2 do
+    {:ok, sof_dims}
+  end
+
+  defp scan_jpeg_after_ff(<<marker, _rest::binary>>, _max_dim, _max_px, _sof_dims, _segments)
+       when marker in [0x00, 0xD9, 0xDA] do
+    {:error, :invalid_image}
+  end
+
+  defp scan_jpeg_after_ff(<<marker, rest::binary>>, max_dim, max_px, sof_dims, segments)
+       when marker in @jpeg_standalone_markers do
+    scan_jpeg_markers(rest, max_dim, max_px, sof_dims, segments + 1)
   end
 
   defp scan_jpeg_after_ff(
-         <<marker, length::16-big, _precision::8, height::16-big, width::16-big, _rest::binary>>
+         <<marker, length::16-big, _precision::8, height::16-big, width::16-big,
+           num_components::8, _rest::binary>> = all,
+         max_dim,
+         max_px,
+         sof_dims,
+         segments
        )
-       when marker in @jpeg_sof_markers and length >= 7 and width > 0 and height > 0 do
-    {:ok, {width, height}}
-  end
-
-  defp scan_jpeg_after_ff(<<marker, _rest::binary>>) when marker in @jpeg_sof_markers do
-    {:error, :invalid_image}
-  end
-
-  defp scan_jpeg_after_ff(<<_marker, length::16-big, rest::binary>>) when length >= 2 do
+       when marker in @jpeg_sof_markers and length >= 11 and num_components >= 1 and
+              length == 8 + 3 * num_components and width > 0 and height > 0 do
     skip = length - 2
 
-    case rest do
-      <<_segment::binary-size(^skip), tail::binary>> -> scan_jpeg_markers(tail)
+    with :ok <- check_dimensions({width, height}, max_dim, max_px),
+         true <- is_nil(sof_dims),
+         <<_m::8, _l::16-big, _segment::binary-size(^skip), tail::binary>> <- all do
+      scan_jpeg_markers(tail, max_dim, max_px, {width, height}, segments + 1)
+    else
+      {:error, _reason} = err -> err
       _ -> {:error, :invalid_image}
     end
   end
 
-  defp scan_jpeg_after_ff(_rest), do: {:error, :invalid_image}
+  defp scan_jpeg_after_ff(<<marker, _rest::binary>>, _max_dim, _max_px, _sof_dims, _segments)
+       when marker in @jpeg_sof_markers do
+    {:error, :invalid_image}
+  end
+
+  defp scan_jpeg_after_ff(
+         <<_marker, length::16-big, rest::binary>>,
+         max_dim,
+         max_px,
+         sof_dims,
+         segs
+       )
+       when length >= 2 do
+    skip = length - 2
+
+    case rest do
+      <<_segment::binary-size(^skip), tail::binary>> ->
+        scan_jpeg_markers(tail, max_dim, max_px, sof_dims, segs + 1)
+
+      _ ->
+        {:error, :invalid_image}
+    end
+  end
+
+  defp scan_jpeg_after_ff(_rest, _max_dim, _max_px, _sof_dims, _segments),
+    do: {:error, :invalid_image}
+
+  defp check_frame_budget({width, height}, frame_count, prev_total_pixels, limits) do
+    if frame_count > limits.max_frames do
+      {:error, :too_many_frames}
+    else
+      check_frame_dimensions_and_budget({width, height}, prev_total_pixels, limits)
+    end
+  end
+
+  defp check_frame_dimensions_and_budget({width, height}, prev_total_pixels, limits) do
+    with :ok <- check_dimensions({width, height}, limits.max_dimension, limits.max_pixels) do
+      if prev_total_pixels + width * height <= limits.max_total_pixels do
+        :ok
+      else
+        {:error, :dimensions_too_large}
+      end
+    end
+  end
 
   defp check_dimensions({width, height}, max_dimension, max_pixels)
        when is_integer(width) and width > 0 and is_integer(height) and height > 0 and

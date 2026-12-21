@@ -284,4 +284,113 @@ defmodule Freechat.AuditRegressionsTest do
       refute html =~ "has already been taken"
     end
   end
+
+  describe "Image sanitization and animation frame cap integration" do
+    test "Chat.send_message strips JPEG/PNG metadata before persisting and rejects over-frame GIFs" do
+      [general | _] = Chat.ensure_default_rooms!()
+      alice = register_user!("img_sanitize_user")
+      scope = Scope.for_user(alice)
+
+      jpeg_orig =
+        Base.decode64!(
+          """
+          /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIs
+          IxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAACAAMBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcI
+          CQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcY
+          GRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKj
+          pKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/ACv/2Q==
+          """,
+          ignore: :whitespace
+        )
+
+      <<0xFF, 0xD8, jpeg_rest::binary>> = jpeg_orig
+      extra = "Canon GPS_SECRET_40.7128N\0"
+      extra_offset = 8 + 2 + 24 + 4
+
+      tiff =
+        <<"MM", 42::16-big, 8::32-big, 2::16-big, 0x010E::16-big, 2::16-big,
+          byte_size(extra)::32-big, extra_offset::32-big, 0x0112::16-big, 3::16-big, 1::32-big,
+          6::16-big, 0::16-big, 0::32-big, extra::binary>>
+
+      app1_payload = <<"Exif", 0, 0, tiff::binary>>
+      app1 = <<0xFF, 0xE1, byte_size(app1_payload) + 2::16-big, app1_payload::binary>>
+      com = <<0xFF, 0xFE, 12::16-big, "SECRET_COM">>
+      dirty_jpeg = <<0xFF, 0xD8, app1::binary, com::binary, jpeg_rest::binary, "TRAILING">>
+
+      assert {:ok, jpeg_msg} =
+               Chat.send_message(scope, general.id, "", :web,
+                 attachments: [%{filename: "photo.jpg", data: dirty_jpeg}]
+               )
+
+      [jpeg_att] = jpeg_msg.attachments
+
+      assert {:ok, loaded_jpeg_att, stored_jpeg} =
+               Chat.get_attachment_with_blob(scope, jpeg_att.id)
+
+      refute stored_jpeg =~ "Canon"
+      refute stored_jpeg =~ "GPS_SECRET"
+      refute stored_jpeg =~ "SECRET_COM"
+      refute stored_jpeg =~ "TRAILING"
+      assert loaded_jpeg_att.byte_size == byte_size(stored_jpeg)
+
+      assert loaded_jpeg_att.sha256 ==
+               :crypto.hash(:sha256, stored_jpeg) |> Base.encode16(case: :lower)
+
+      assert {:ok, _} = ExRatatui.Image.new(stored_jpeg)
+
+      # PNG with tEXt + eXIf + trailing garbage
+      sig = <<137, 80, 78, 71, 13, 10, 26, 10>>
+
+      <<^sig::binary, ihdr_len::32-big, "IHDR", ihdr_body::binary-size(ihdr_len),
+        ihdr_crc::32-big, png_rest::binary>> = valid_png()
+
+      png_chunk = fn type, data ->
+        crc = :erlang.crc32([type, data])
+        <<byte_size(data)::32-big, type::4-binary, data::binary, crc::32-big>>
+      end
+
+      ihdr = <<ihdr_len::32-big, "IHDR", ihdr_body::binary, ihdr_crc::32-big>>
+
+      dirty_png =
+        IO.iodata_to_binary([
+          sig,
+          ihdr,
+          png_chunk.("eXIf", tiff),
+          png_chunk.("tEXt", <<"Comment", 0, "SecretPrompt">>),
+          png_rest,
+          "TRAILING"
+        ])
+
+      assert {:ok, png_msg} =
+               Chat.send_message(scope, general.id, "", :web,
+                 attachments: [%{filename: "snap.png", data: dirty_png}]
+               )
+
+      [png_att] = png_msg.attachments
+      assert {:ok, loaded_png_att, stored_png} = Chat.get_attachment_with_blob(scope, png_att.id)
+      refute stored_png =~ "Canon"
+      refute stored_png =~ "GPS_SECRET"
+      refute stored_png =~ "SecretPrompt"
+      refute stored_png =~ "TRAILING"
+      assert loaded_png_att.byte_size == byte_size(stored_png)
+
+      assert loaded_png_att.sha256 ==
+               :crypto.hash(:sha256, stored_png) |> Base.encode16(case: :lower)
+
+      assert {:ok, _} = ExRatatui.Image.new(stored_png)
+
+      # GIF exceeding 300-frame cap
+      gif_frames =
+        for _ <- 1..301, into: <<>> do
+          <<0x2C, 0::16-little, 0::16-little, 4::16-little, 4::16-little, 0, 2, 1, 0, 0>>
+        end
+
+      huge_gif = <<"GIF89a", 4::16-little, 4::16-little, 0x00, 0, 0, gif_frames::binary, 0x3B>>
+
+      assert {:error, :too_many_frames} =
+               Chat.send_message(scope, general.id, "", :web,
+                 attachments: [%{filename: "bomb.gif", data: huge_gif}]
+               )
+    end
+  end
 end

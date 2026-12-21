@@ -552,10 +552,10 @@ defmodule Freechat.Chat do
 
   defp validate_single_attachment(%{filename: filename, data: data})
        when is_binary(filename) and is_binary(data) do
-    case ImageValidator.validate(data) do
-      {:ok, metadata} ->
+    case ImageValidator.validate_and_sanitize(data) do
+      {:ok, sanitized_data, metadata} ->
         sanitized = MessageAttachment.sanitize_filename(filename, metadata.content_type)
-        {:ok, Map.merge(metadata, %{filename: sanitized, data: data})}
+        {:ok, Map.merge(metadata, %{filename: sanitized, data: sanitized_data})}
 
       {:error, reason} ->
         {:error, reason}
