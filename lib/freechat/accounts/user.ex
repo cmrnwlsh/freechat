@@ -10,14 +10,21 @@ defmodule Freechat.Accounts.User do
   @foreign_key_type :binary_id
 
   @username_regex ~r/^[a-z0-9][a-z0-9_-]{1,23}$/
+  @ssh_bell_modes [:off, :mentions, :all]
+  @control_chars_regex ~r/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\x{0080}-\x{009F}\x{202A}-\x{202E}\x{2066}-\x{2069}]/u
+  @line_whitespace_regex ~r/[\r\n\t\x{2028}\x{2029}]+/u
+
+  @type ssh_bell_mode :: :off | :mentions | :all
 
   @type t :: %__MODULE__{
           id: binary() | nil,
           username: String.t() | nil,
           display_name: String.t() | nil,
+          status: String.t() | nil,
           password: String.t() | nil,
           hashed_password: String.t() | nil,
           ssh_password_enabled: boolean(),
+          ssh_bell_mode: ssh_bell_mode(),
           inserted_at: DateTime.t() | nil,
           updated_at: DateTime.t() | nil
         }
@@ -25,9 +32,11 @@ defmodule Freechat.Accounts.User do
   schema "users" do
     field :username, :string
     field :display_name, :string
+    field :status, :string
     field :password, :string, virtual: true, redact: true
     field :hashed_password, :string, redact: true
     field :ssh_password_enabled, :boolean, default: true
+    field :ssh_bell_mode, Ecto.Enum, values: @ssh_bell_modes, default: :mentions
 
     has_many :ssh_keys, Freechat.Accounts.UserSSHKey
 
@@ -88,6 +97,29 @@ defmodule Freechat.Accounts.User do
   end
 
   @doc """
+  A user changeset for updating display name, status, and SSH bell preference.
+  """
+  @spec profile_changeset(t(), map()) :: Ecto.Changeset.t()
+  def profile_changeset(user, attrs) do
+    user
+    |> cast(attrs, [:display_name, :status])
+    |> cast(attrs, [:ssh_bell_mode], empty_values: [])
+    |> validate_display_name()
+    |> validate_status()
+    |> validate_required([:ssh_bell_mode])
+  end
+
+  @doc """
+  A user changeset for updating user preferences such as `ssh_bell_mode`.
+  """
+  @spec preferences_changeset(t(), map()) :: Ecto.Changeset.t()
+  def preferences_changeset(user, attrs) do
+    user
+    |> cast(attrs, [:ssh_bell_mode], empty_values: [])
+    |> validate_required([:ssh_bell_mode])
+  end
+
+  @doc """
   Verifies the plaintext password against the stored bcrypt hash.
   """
   @spec valid_password?(t(), String.t()) :: boolean()
@@ -121,30 +153,74 @@ defmodule Freechat.Accounts.User do
     |> validate_format(:username, @username_regex,
       message: "must start with a letter or digit and use only lowercase letters, numbers, - or _"
     )
-    |> unsafe_validate_unique(:username, Freechat.Repo)
+    |> maybe_unsafe_validate_unique_username()
     |> unique_constraint(:username)
   end
 
+  defp maybe_unsafe_validate_unique_username(changeset) do
+    if Freechat.DB.local_repo?() do
+      unsafe_validate_unique(changeset, :username, Freechat.Repo)
+    else
+      changeset
+    end
+  end
+
   defp validate_display_name(changeset) do
-    changeset
-    |> update_change(:display_name, fn
-      value when is_binary(value) ->
-        case String.trim(value) do
-          "" -> nil
-          trimmed -> trimmed
+    validate_single_line_field(changeset, :display_name, 40)
+  end
+
+  defp validate_status(changeset) do
+    validate_single_line_field(changeset, :status, 80)
+  end
+
+  defp validate_single_line_field(changeset, field, max_length) do
+    case fetch_change(changeset, field) do
+      {:ok, value} when is_binary(value) ->
+        if String.valid?(value) do
+          changeset
+          |> put_change(field, sanitize_single_line(value))
+          |> validate_length(field, max: max_length)
+        else
+          add_error(changeset, field, "must be valid UTF-8")
         end
 
-      other ->
-        other
-    end)
-    |> validate_length(:display_name, max: 40)
+      _ ->
+        validate_length(changeset, field, max: max_length)
+    end
   end
+
+  defp sanitize_single_line(value) when is_binary(value) do
+    cleaned =
+      value
+      |> String.replace(@control_chars_regex, "")
+      |> String.replace(@line_whitespace_regex, " ")
+      |> String.trim()
+
+    if cleaned == "", do: nil, else: cleaned
+  end
+
+  defp sanitize_single_line(other), do: other
 
   defp validate_password(changeset, opts) do
     changeset
     |> validate_required([:password])
+    |> validate_utf8(:password)
     |> validate_length(:password, min: 8, max: 72)
     |> maybe_hash_password(opts)
+  end
+
+  defp validate_utf8(changeset, field) do
+    case fetch_change(changeset, field) do
+      {:ok, value} when is_binary(value) ->
+        if String.valid?(value) do
+          changeset
+        else
+          add_error(changeset, field, "must be valid UTF-8")
+        end
+
+      _ ->
+        changeset
+    end
   end
 
   defp maybe_hash_password(changeset, opts) do

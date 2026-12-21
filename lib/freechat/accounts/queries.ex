@@ -7,15 +7,25 @@ defmodule Freechat.Accounts.Queries do
 
   alias Freechat.Accounts.{User, UserSSHKey, UserToken}
   alias Freechat.Chat.{Room, RoomMembership}
-  alias Freechat.Repo
+  alias Freechat.{Repo, UUID}
 
   @default_channel_names ["general", "random"]
 
-  @spec get_user(binary()) :: User.t() | nil
-  def get_user(id), do: Repo.get(User, id)
+  @spec get_user(term()) :: User.t() | nil
+  def get_user(id) do
+    case UUID.cast(id) do
+      {:ok, valid_id} -> Repo.get(User, valid_id)
+      :error -> nil
+    end
+  end
 
-  @spec get_user!(binary()) :: User.t()
-  def get_user!(id), do: Repo.get!(User, id)
+  @spec get_user!(term()) :: User.t()
+  def get_user!(id) do
+    case UUID.cast(id) do
+      {:ok, valid_id} -> Repo.get!(User, valid_id)
+      :error -> raise Ecto.NoResultsError, queryable: User
+    end
+  end
 
   @spec get_user_by_username(String.t()) :: User.t() | nil
   def get_user_by_username(username) when is_binary(username) do
@@ -28,38 +38,51 @@ defmodule Freechat.Accounts.Queries do
     end
   end
 
-  @spec register_user(map()) :: {:ok, User.t()} | {:error, Ecto.Changeset.t()}
+  @spec register_user(map()) :: {:ok, User.t(), [binary()]} | {:error, Ecto.Changeset.t()}
   def register_user(attrs) do
-    Repo.transaction(fn ->
-      case %User{} |> User.registration_changeset(attrs) |> Repo.insert() do
-        {:ok, user} ->
-          join_default_rooms(user.id)
-          user
+    case Repo.transaction(fn ->
+           case %User{} |> User.registration_changeset(attrs) |> Repo.insert() do
+             {:ok, user} ->
+               joined_room_ids = join_default_rooms(user.id)
+               {user, joined_room_ids}
 
-        {:error, changeset} ->
-          Repo.rollback(changeset)
-      end
-    end)
+             {:error, changeset} ->
+               Repo.rollback(changeset)
+           end
+         end) do
+      {:ok, {user, joined_room_ids}} -> {:ok, user, joined_room_ids}
+      {:error, changeset} -> {:error, changeset}
+    end
   end
 
   @spec update_user_password(User.t(), String.t(), map()) ::
-          {:ok, User.t()} | {:error, Ecto.Changeset.t()}
+          {:ok, User.t(), [binary()]} | {:error, Ecto.Changeset.t()}
   def update_user_password(%User{} = user, current_password, attrs) do
     changeset =
       user
       |> User.password_changeset(attrs)
       |> User.validate_current_password(current_password)
 
-    Repo.transaction(fn ->
-      case Repo.update(changeset) do
-        {:ok, updated_user} ->
-          Repo.delete_all(from t in UserToken, where: t.user_id == ^updated_user.id)
-          updated_user
+    case Repo.transaction(fn ->
+           case Repo.update(changeset) do
+             {:ok, updated_user} ->
+               session_tokens =
+                 from(t in UserToken,
+                   where: t.user_id == ^updated_user.id and t.context == "session",
+                   select: t.token
+                 )
+                 |> Repo.all()
 
-        {:error, failed_changeset} ->
-          Repo.rollback(failed_changeset)
-      end
-    end)
+               Repo.delete_all(from t in UserToken, where: t.user_id == ^updated_user.id)
+               {updated_user, session_tokens}
+
+             {:error, failed_changeset} ->
+               Repo.rollback(failed_changeset)
+           end
+         end) do
+      {:ok, {updated_user, session_tokens}} -> {:ok, updated_user, session_tokens}
+      {:error, failed_changeset} -> {:error, failed_changeset}
+    end
   end
 
   @spec insert_session_token(UserToken.t()) :: {:ok, UserToken.t()} | {:error, Ecto.Changeset.t()}
@@ -80,13 +103,19 @@ defmodule Freechat.Accounts.Queries do
     :ok
   end
 
-  @spec list_user_ssh_keys(binary()) :: [UserSSHKey.t()]
+  @spec list_user_ssh_keys(term()) :: [UserSSHKey.t()]
   def list_user_ssh_keys(user_id) do
-    from(k in UserSSHKey,
-      where: k.user_id == ^user_id,
-      order_by: [desc: k.inserted_at]
-    )
-    |> Repo.all()
+    case UUID.cast(user_id) do
+      {:ok, valid_user_id} ->
+        from(k in UserSSHKey,
+          where: k.user_id == ^valid_user_id,
+          order_by: [desc: k.inserted_at]
+        )
+        |> Repo.all()
+
+      :error ->
+        []
+    end
   end
 
   @spec create_user_ssh_key(binary(), map()) ::
@@ -97,9 +126,18 @@ defmodule Freechat.Accounts.Queries do
     |> Repo.insert()
   end
 
-  @spec delete_user_ssh_key(binary(), binary()) ::
+  @spec delete_user_ssh_key(term(), term()) ::
           {:ok, UserSSHKey.t()} | {:error, :not_found}
   def delete_user_ssh_key(user_id, key_id) do
+    with {:ok, valid_user_id} <- UUID.cast(user_id),
+         {:ok, valid_key_id} <- UUID.cast(key_id) do
+      do_delete_user_ssh_key(valid_user_id, valid_key_id)
+    else
+      :error -> {:error, :not_found}
+    end
+  end
+
+  defp do_delete_user_ssh_key(user_id, key_id) do
     Repo.transaction(fn ->
       case Repo.get_by(UserSSHKey, id: key_id, user_id: user_id) do
         nil ->
@@ -113,18 +151,54 @@ defmodule Freechat.Accounts.Queries do
     end)
   end
 
-  @spec update_ssh_password_enabled(binary(), boolean()) ::
+  @spec update_ssh_password_enabled(term(), boolean()) ::
           {:ok, User.t()} | {:error, :not_found | :requires_ssh_key | Ecto.Changeset.t()}
   def update_ssh_password_enabled(user_id, enabled?) when is_boolean(enabled?) do
-    Repo.transaction(fn ->
-      case Repo.get(User, user_id) do
-        nil ->
-          Repo.rollback(:not_found)
+    case UUID.cast(user_id) do
+      {:ok, valid_user_id} ->
+        Repo.transaction(fn ->
+          case Repo.get(User, valid_user_id) do
+            nil -> Repo.rollback(:not_found)
+            %User{} = user -> do_update_ssh_password_enabled(user, enabled?)
+          end
+        end)
 
-        %User{} = user ->
-          do_update_ssh_password_enabled(user, enabled?)
-      end
-    end)
+      :error ->
+        {:error, :not_found}
+    end
+  end
+
+  @spec update_user_profile(term(), map()) ::
+          {:ok, User.t()} | {:error, :not_found | Ecto.Changeset.t()}
+  def update_user_profile(user_id, attrs) when is_map(attrs) do
+    case UUID.cast(user_id) do
+      {:ok, valid_user_id} ->
+        case Repo.get(User, valid_user_id) do
+          nil -> {:error, :not_found}
+          %User{} = user -> user |> User.profile_changeset(attrs) |> Repo.update()
+        end
+
+      :error ->
+        {:error, :not_found}
+    end
+  end
+
+  @spec update_ssh_bell_mode(term(), term()) ::
+          {:ok, User.t()} | {:error, :not_found | Ecto.Changeset.t()}
+  def update_ssh_bell_mode(user_id, mode) do
+    case UUID.cast(user_id) do
+      {:ok, valid_user_id} ->
+        case Repo.get(User, valid_user_id) do
+          nil ->
+            {:error, :not_found}
+
+          %User{} = user ->
+            user |> User.preferences_changeset(%{ssh_bell_mode: mode}) |> Repo.update()
+        end
+
+      :error ->
+        {:error, :not_found}
+    end
   end
 
   defp do_update_ssh_password_enabled(user, false) do
@@ -171,14 +245,20 @@ defmodule Freechat.Accounts.Queries do
     |> Repo.one()
   end
 
-  @spec touch_ssh_key_last_used(binary()) :: :ok
+  @spec touch_ssh_key_last_used(term()) :: :ok
   def touch_ssh_key_last_used(key_id) do
-    now = DateTime.utc_now()
+    case UUID.cast(key_id) do
+      {:ok, valid_key_id} ->
+        now = DateTime.utc_now()
 
-    from(k in UserSSHKey, where: k.id == ^key_id)
-    |> Repo.update_all(set: [last_used_at: now])
+        from(k in UserSSHKey, where: k.id == ^valid_key_id)
+        |> Repo.update_all(set: [last_used_at: now])
 
-    :ok
+        :ok
+
+      :error ->
+        :ok
+    end
   end
 
   defp join_default_rooms(user_id) do
@@ -191,15 +271,27 @@ defmodule Freechat.Accounts.Queries do
       )
       |> Repo.all()
 
-    Enum.each(room_ids, fn room_id ->
-      %RoomMembership{}
-      |> RoomMembership.changeset(%{
-        room_id: room_id,
-        user_id: user_id,
-        role: :member,
-        last_read_at: now
-      })
-      |> Repo.insert(on_conflict: :nothing)
-    end)
+    Enum.filter(room_ids, &insert_default_membership(&1, user_id, now))
+  end
+
+  defp insert_default_membership(room_id, user_id, now) do
+    {count, _} =
+      Repo.insert_all(
+        RoomMembership,
+        [
+          %{
+            id: Ecto.UUID.generate(),
+            room_id: room_id,
+            user_id: user_id,
+            role: :member,
+            last_read_at: now,
+            inserted_at: now,
+            updated_at: now
+          }
+        ],
+        on_conflict: :nothing
+      )
+
+    count == 1
   end
 end

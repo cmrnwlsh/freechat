@@ -1,13 +1,14 @@
 defmodule Freechat.RateLimiterTest do
   use FreechatWeb.ConnCase, async: false
 
+  import ExUnit.CaptureLog
   import Phoenix.LiveViewTest
 
   alias Freechat.Accounts
   alias Freechat.Accounts.Scope
   alias Freechat.Chat
   alias Freechat.RateLimiter
-  alias Freechat.SSH.Authenticator
+  alias Freechat.SSH.{Authenticator, KeyCallback}
 
   defp put_rate_limit(action, {limit, window_ms}) do
     prev = Application.get_env(:freechat, :rate_limits, [])
@@ -251,5 +252,213 @@ defmodule Freechat.RateLimiterTest do
       )
 
     assert Phoenix.Flash.get(blocked.assigns.flash, :error) =~ "Too many login attempts"
+  end
+
+  test "enforces configured :chat_reaction and :image_upload buckets with subject isolation" do
+    rate_limits = Application.get_env(:freechat, :rate_limits, [])
+    assert Keyword.get(rate_limits, :chat_reaction) == {200, 10_000}
+    assert Keyword.get(rate_limits, :image_upload) == {100, 60_000}
+
+    put_rate_limit(:chat_reaction, {2, 60_000})
+    put_rate_limit(:image_upload, {2, 60_000})
+
+    assert :ok = RateLimiter.check_rate(:chat_reaction, "user-1")
+    assert :ok = RateLimiter.check_rate(:chat_reaction, "user-1")
+    assert {:error, :rate_limited} = RateLimiter.check_rate(:chat_reaction, "user-1")
+    assert :ok = RateLimiter.check_rate(:chat_reaction, "user-2")
+
+    assert :ok = RateLimiter.check_rate(:image_upload, "user-1")
+    assert :ok = RateLimiter.check_rate(:image_upload, "user-1")
+    assert {:error, :rate_limited} = RateLimiter.check_rate(:image_upload, "user-1")
+    assert :ok = RateLimiter.check_rate(:image_upload, "user-2")
+  end
+
+  test "falls back to module defaults for :chat_reaction (40/10s) and :image_upload (10/60s)" do
+    prev = Application.get_env(:freechat, :rate_limits, [])
+    Application.put_env(:freechat, :rate_limits, [])
+
+    on_exit(fn ->
+      Application.put_env(:freechat, :rate_limits, prev)
+    end)
+
+    for _ <- 1..10 do
+      assert :ok = RateLimiter.check_rate(:image_upload, "default-user")
+    end
+
+    assert {:error, :rate_limited} = RateLimiter.check_rate(:image_upload, "default-user")
+
+    for _ <- 1..40 do
+      assert :ok = RateLimiter.check_rate(:chat_reaction, "default-user")
+    end
+
+    assert {:error, :rate_limited} = RateLimiter.check_rate(:chat_reaction, "default-user")
+  end
+
+  test "check_rates/1 rolls back earlier ETS increments when a later bucket is rate limited" do
+    assert :ok = RateLimiter.check_rates([])
+
+    # Exhaust bucket B completely while bucket A is fresh
+    assert :ok = RateLimiter.check_rate(:bucket_b, "user-1", limit: 2, window_ms: 60_000)
+    assert :ok = RateLimiter.check_rate(:bucket_b, "user-1", limit: 2, window_ms: 60_000)
+
+    # Repeated rejected multi-bucket checks must NOT burn bucket A quota
+    for _ <- 1..5 do
+      assert {:error, :rate_limited} =
+               RateLimiter.check_rates([
+                 {:bucket_a, "user-1", limit: 3, window_ms: 60_000},
+                 {:bucket_b, "user-1", limit: 2, window_ms: 60_000}
+               ])
+    end
+
+    # Bucket A still retains its entire 3-request budget
+    assert :ok = RateLimiter.check_rate(:bucket_a, "user-1", limit: 3, window_ms: 60_000)
+    assert :ok = RateLimiter.check_rate(:bucket_a, "user-1", limit: 3, window_ms: 60_000)
+    assert :ok = RateLimiter.check_rate(:bucket_a, "user-1", limit: 3, window_ms: 60_000)
+
+    assert {:error, :rate_limited} =
+             RateLimiter.check_rate(:bucket_a, "user-1", limit: 3, window_ms: 60_000)
+  end
+
+  test "check_rates/1 leaves later buckets untouched when an earlier bucket fails and handles duplicates" do
+    # Exhaust bucket A while bucket B is fresh
+    assert :ok = RateLimiter.check_rate(:bucket_a, "user-2", limit: 1, window_ms: 60_000)
+
+    for _ <- 1..3 do
+      assert {:error, :rate_limited} =
+               RateLimiter.check_rates([
+                 {:bucket_a, "user-2", limit: 1, window_ms: 60_000},
+                 {:bucket_b, "user-2", limit: 2, window_ms: 60_000}
+               ])
+    end
+
+    # Bucket B still retains its full 2-request budget
+    assert :ok = RateLimiter.check_rate(:bucket_b, "user-2", limit: 2, window_ms: 60_000)
+    assert :ok = RateLimiter.check_rate(:bucket_b, "user-2", limit: 2, window_ms: 60_000)
+
+    assert {:error, :rate_limited} =
+             RateLimiter.check_rate(:bucket_b, "user-2", limit: 2, window_ms: 60_000)
+
+    # All buckets passing consumes 1 token from each bucket
+    assert :ok =
+             RateLimiter.check_rates([
+               {:bucket_c, "user-3", limit: 2, window_ms: 60_000},
+               {:bucket_d, "user-3", limit: 1, window_ms: 60_000}
+             ])
+
+    assert {:error, :rate_limited} =
+             RateLimiter.check_rate(:bucket_d, "user-3", limit: 1, window_ms: 60_000)
+
+    assert :ok = RateLimiter.check_rate(:bucket_c, "user-3", limit: 2, window_ms: 60_000)
+
+    assert {:error, :rate_limited} =
+             RateLimiter.check_rate(:bucket_c, "user-3", limit: 2, window_ms: 60_000)
+
+    # Duplicate bucket exceeding limit rolls back cleanly without burning the slot
+    assert {:error, :rate_limited} =
+             RateLimiter.check_rates([
+               {:bucket_dup, "user-4", limit: 1, window_ms: 60_000},
+               {:bucket_dup, "user-4", limit: 1, window_ms: 60_000}
+             ])
+
+    assert :ok = RateLimiter.check_rate(:bucket_dup, "user-4", limit: 1, window_ms: 60_000)
+  end
+
+  test "enforces SSH pubkey rate limits, atomic password rollback, bounded ETS subjects, and safe charlist decoding (T5-S2)" do
+    {:ok, alice} =
+      Accounts.register_user(%{username: "t5_pk_alice", password: "pässwörd_🔐"})
+
+    {:ok, _bob} =
+      Accounts.register_user(%{username: "t5_pk_bob", password: "supersecretpassword"})
+
+    {:ECPrivateKey, _, _priv, params, pub_bytes, _} =
+      :public_key.generate_key({:namedCurve, :ed25519})
+
+    pubkey = {{:ECPoint, pub_bytes}, params}
+
+    raw_key =
+      :ssh_file.encode([{pubkey, [{:comment, ~c"a@b"}]}], :auth_keys)
+      |> to_string()
+      |> String.trim()
+
+    {:ok, _} =
+      Accounts.create_user_ssh_key(Scope.for_user(alice), %{title: "K", public_key: raw_key})
+
+    # 1. Valid UTF-8 password charlist authenticates cleanly
+    assert {true, 0} ==
+             Authenticator.verify_password(
+               ~c"t5_pk_alice",
+               String.to_charlist("pässwörd_🔐"),
+               nil,
+               :undefined
+             )
+
+    # 2. Invalid/non-UTF-8 charlists never crash password or pubkey callbacks
+    for bad <- [[0xD800], [-1], [<<0xFF, 0xFE>>]] do
+      assert :disconnect == Authenticator.verify_password(bad, ~c"pw", nil, :undefined)
+      assert :disconnect == Authenticator.verify_password(~c"t5_pk_alice", bad, nil, :undefined)
+      assert false == KeyCallback.is_auth_key(pubkey, bad, [])
+    end
+
+    # 3. Pubkey per-user and global rate limits throttle repeated probes
+    RateLimiter.reset!()
+    put_rate_limit(:ssh_pubkey, {2, 60_000})
+    put_rate_limit(:ssh_pubkey_global, {5, 60_000})
+
+    assert true == KeyCallback.is_auth_key(pubkey, ~c"t5_pk_alice", [])
+    assert true == KeyCallback.is_auth_key(pubkey, ~c"t5_pk_alice", [])
+    assert false == KeyCallback.is_auth_key(pubkey, ~c"t5_pk_alice", [])
+    assert false == KeyCallback.is_auth_key(pubkey, ~c"t5_pk_bob", [])
+
+    # 4. Exhausted per-user :ssh_auth bucket rolls back and does NOT burn :ssh_auth_global
+    RateLimiter.reset!()
+    put_rate_limit(:ssh_auth, {1, 60_000})
+    put_rate_limit(:ssh_auth_global, {2, 60_000})
+
+    assert {false, 1} == Authenticator.verify_password(~c"t5_pk_alice", ~c"bad", nil, :undefined)
+
+    for _ <- 1..5 do
+      assert :disconnect ==
+               Authenticator.verify_password(~c"t5_pk_alice", ~c"bad", nil, :undefined)
+    end
+
+    assert {true, 0} ==
+             Authenticator.verify_password(
+               ~c"t5_pk_bob",
+               ~c"supersecretpassword",
+               nil,
+               :undefined
+             )
+
+    # 5. Oversized 20 KB usernames hash to bounded ETS subject keys (<= 72 bytes)
+    RateLimiter.reset!()
+    huge_user = List.duplicate(?a, 20_000)
+    assert false == KeyCallback.is_auth_key(pubkey, huge_user, [])
+    assert {false, 1} == Authenticator.verify_password(huge_user, ~c"bad", nil, :undefined)
+
+    entries = :ets.tab2list(:freechat_rate_limiter)
+
+    assert Enum.all?(entries, fn {{_action, subject, _win}, _cnt, _exp} ->
+             not is_binary(subject) or byte_size(subject) <= 72
+           end)
+  end
+
+  test "log_auth_failure/3 strips ANSI/control sequences and handles invalid charlists safely (T5-S3)" do
+    log =
+      capture_log(fn ->
+        assert :ok =
+                 Authenticator.log_auth_failure(
+                   ~c"evil\e[31m\a\r\nFAKE",
+                   {{127, 0, 0, 1}, 1234},
+                   :bad_pwd
+                 )
+
+        assert :ok =
+                 Authenticator.log_auth_failure([0xD800], {{127, 0, 0, 1}, 1235}, :bad_pwd)
+      end)
+
+    assert log =~ "user=evil[31m_FAKE ip=127.0.0.1"
+    assert log =~ "user=invalid ip=127.0.0.1"
+    refute log =~ "\e[31m"
+    refute log =~ <<7>>
   end
 end

@@ -53,9 +53,14 @@ if config_env() != :test do
 
   parse_pos_int = fn env_var, default ->
     case System.get_env(env_var) do
-      nil -> default
-      "" -> default
-      val -> max(String.to_integer(val), 1)
+      nil ->
+        default
+
+      raw ->
+        case Integer.parse(String.trim(raw)) do
+          {val, ""} when val > 0 -> val
+          _ -> default
+        end
     end
   end
 
@@ -98,6 +103,44 @@ if config_env() != :test do
       _ -> not on_fly?
     end
 
+  ssh_image_protocol =
+    case System.get_env("SSH_IMAGE_PROTOCOL") do
+      nil ->
+        :auto
+
+      raw ->
+        case raw |> String.trim() |> String.downcase() do
+          "auto" -> :auto
+          "halfblocks" -> :halfblocks
+          "kitty" -> :kitty
+          "sixel" -> :sixel
+          "iterm2" -> :iterm2
+          _ -> :auto
+        end
+    end
+
+  parse_font_size = fn env_var, default ->
+    case System.get_env(env_var) do
+      nil ->
+        default
+
+      raw ->
+        case String.split(String.trim(raw), ~r/[xX,]/) do
+          [w_str, h_str] ->
+            with {w, ""} <- Integer.parse(String.trim(w_str)),
+                 {h, ""} <- Integer.parse(String.trim(h_str)),
+                 true <- w > 0 and h > 0 do
+              {w, h}
+            else
+              _ -> default
+            end
+
+          _ ->
+            default
+        end
+    end
+  end
+
   config :freechat, :ssh,
     enabled: ssh_enabled,
     port: ssh_port,
@@ -111,7 +154,9 @@ if config_env() != :test do
     negotiation_timeout_ms: parse_pos_int.("SSH_NEGOTIATION_TIMEOUT_MS", 30_000),
     max_initial_idle_time_ms: parse_pos_int.("SSH_MAX_INITIAL_IDLE_TIME_MS", 30_000),
     idle_time_ms: parse_pos_int.("SSH_IDLE_TIME_MS", 60_000),
-    system_dir: ssh_system_dir
+    system_dir: ssh_system_dir,
+    image_protocol: ssh_image_protocol,
+    image_font_size: parse_font_size.("SSH_IMAGE_FONT_SIZE", {10, 20})
 
   allow_registration =
     case System.get_env("ALLOW_REGISTRATION") do
@@ -147,6 +192,10 @@ if config_env() != :test do
 
   config :freechat, :trust_proxy_headers, trust_proxy_headers
   config :freechat, :fly_proxy, on_fly?
+
+  config :freechat,
+         :max_image_upload_bytes,
+         parse_pos_int.("MAX_IMAGE_UPLOAD_BYTES", 5_000_000)
 
   if db_path = System.get_env("DATABASE_PATH") do
     config :freechat, Freechat.Repo,

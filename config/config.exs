@@ -28,7 +28,9 @@ config :freechat, :ssh,
   negotiation_timeout_ms: 30_000,
   max_initial_idle_time_ms: 30_000,
   idle_time_ms: 60_000,
-  system_dir: nil
+  system_dir: nil,
+  image_protocol: :auto,
+  image_font_size: {10, 20}
 
 config :freechat, :registration,
   enabled: true,
@@ -36,6 +38,7 @@ config :freechat, :registration,
 
 config :freechat, :trust_proxy_headers, false
 config :freechat, :fly_proxy, false
+config :freechat, :max_image_upload_bytes, 5_000_000
 
 config :freechat, :rate_limits,
   web_login: {10, 60_000},
@@ -44,7 +47,9 @@ config :freechat, :rate_limits,
   ssh_auth: {10, 60_000},
   ssh_auth_ip: {20, 60_000},
   ssh_auth_global: {60, 60_000},
-  chat_message: {25, 10_000}
+  chat_message: {25, 10_000},
+  chat_reaction: {40, 10_000},
+  image_upload: {10, 60_000}
 
 config :freechat, FreechatWeb.Endpoint,
   url: [host: "localhost"],

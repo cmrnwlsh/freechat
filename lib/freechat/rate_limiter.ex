@@ -1,7 +1,7 @@
 defmodule Freechat.RateLimiter do
   @moduledoc """
   Zero-dependency ETS-backed fixed-window rate limiter protecting web auth,
-  SSH password authentication, and chat message bursts.
+  SSH password authentication, chat message bursts, reactions, and image uploads.
   """
 
   use GenServer
@@ -16,7 +16,11 @@ defmodule Freechat.RateLimiter do
     ssh_auth: {10, 60_000},
     ssh_auth_ip: {20, 60_000},
     ssh_auth_global: {60, 60_000},
-    chat_message: {25, 10_000}
+    ssh_pubkey: {60, 60_000},
+    ssh_pubkey_global: {300, 60_000},
+    chat_message: {25, 10_000},
+    chat_reaction: {40, 10_000},
+    image_upload: {10, 60_000}
   }
 
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -56,6 +60,29 @@ defmodule Freechat.RateLimiter do
         else
           {:error, :rate_limited}
         end
+    end
+  end
+
+  @type rate_check :: {atom(), term()} | {atom(), term(), keyword()}
+
+  @doc """
+  Checks and increments multiple `{action, subject}` (or `{action, subject, opts}`)
+  rate-limit buckets in order.
+
+  If any bucket exceeds its limit, every increment performed during this call
+  is rolled back against its exact ETS window key so a rejected request never
+  burns quota in sibling buckets.
+  """
+  @spec check_rates([rate_check()]) :: :ok | {:error, :rate_limited}
+  def check_rates([]), do: :ok
+
+  def check_rates(checks) when is_list(checks) do
+    case :ets.whereis(@table) do
+      :undefined ->
+        :ok
+
+      _ref ->
+        acquire_checks(checks, [])
     end
   end
 
@@ -109,6 +136,52 @@ defmodule Freechat.RateLimiter do
         match_spec = [{{:_, :_, :"$1"}, [{:<, :"$1", now_ms}], [true]}]
         :ets.select_delete(@table, match_spec)
     end
+  end
+
+  defp acquire_checks([], _acquired), do: :ok
+
+  defp acquire_checks([check | rest], acquired) do
+    case acquire_bucket(check) do
+      {:ok, key} ->
+        acquire_checks(rest, [key | acquired])
+
+      {:error, key} ->
+        Enum.each([key | acquired], &rollback_key/1)
+        {:error, :rate_limited}
+    end
+  end
+
+  defp acquire_bucket({action, subject}) when is_atom(action) do
+    acquire_bucket({action, subject, []})
+  end
+
+  defp acquire_bucket({action, subject, opts}) when is_atom(action) and is_list(opts) do
+    {limit, window_ms} = resolve_limit(action, opts)
+    now_ms = System.monotonic_time(:millisecond)
+    window_id = Integer.floor_div(now_ms, window_ms)
+    expires_at_ms = (window_id + 1) * window_ms
+    key = {action, subject, window_id}
+
+    count =
+      :ets.update_counter(
+        @table,
+        key,
+        {2, 1},
+        {key, 0, expires_at_ms}
+      )
+
+    if count <= limit do
+      {:ok, key}
+    else
+      {:error, key}
+    end
+  end
+
+  defp rollback_key(key) do
+    :ets.update_counter(@table, key, {2, -1, 0, 0})
+    :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   defp resolve_limit(action, opts) do

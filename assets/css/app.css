@@ -13,6 +13,11 @@
   display: contents;
 }
 
+.chat-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(113, 113, 122, 0.35) transparent;
+}
+
 .chat-scroll::-webkit-scrollbar {
   width: 6px;
 }
@@ -24,6 +29,12 @@
 .chat-scroll::-webkit-scrollbar-thumb {
   background-color: rgba(113, 113, 122, 0.35);
   border-radius: 9999px;
+}
+
+.phx-drop-target-active {
+  outline: 2px dashed rgba(99, 102, 241, 0.8);
+  outline-offset: -4px;
+  background-color: rgba(49, 46, 129, 0.2);
 }
 
 .pb-safe {

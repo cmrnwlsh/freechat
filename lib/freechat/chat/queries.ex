@@ -6,8 +6,26 @@ defmodule Freechat.Chat.Queries do
   import Ecto.Query
 
   alias Freechat.Accounts.User
-  alias Freechat.Chat.{Mentions, Message, Room, RoomMembership}
-  alias Freechat.Repo
+
+  alias Freechat.Chat.{
+    AttachmentBlob,
+    Emojis,
+    Mentions,
+    Message,
+    MessageAttachment,
+    MessageReaction,
+    Room,
+    RoomMembership
+  }
+
+  alias Freechat.{Repo, UUID}
+
+  @max_distinct_reactions 20
+  @default_page_limit 50
+  @max_page_limit 200
+  @default_search_limit 25
+  @max_search_limit 100
+  @max_edit_reply_refresh 200
 
   @default_rooms [
     %{name: "general", topic: "General discussion across Web and SSH"},
@@ -25,23 +43,35 @@ defmodule Freechat.Chat.Queries do
     end)
   end
 
-  @spec ensure_user_default_memberships(binary()) :: :ok
+  @spec ensure_user_default_memberships(binary()) :: [binary()]
   def ensure_user_default_memberships(user_id) do
     rooms = ensure_default_rooms!()
     now = DateTime.utc_now()
 
-    Enum.each(rooms, fn room ->
-      %RoomMembership{}
-      |> RoomMembership.changeset(%{
-        room_id: room.id,
-        user_id: user_id,
-        role: :member,
-        last_read_at: now
-      })
-      |> Repo.insert(on_conflict: :nothing)
-    end)
+    rooms
+    |> Enum.filter(fn room -> insert_default_membership?(room.id, user_id, now) end)
+    |> Enum.map(& &1.id)
+  end
 
-    :ok
+  defp insert_default_membership?(room_id, user_id, now) do
+    {count, _} =
+      Repo.insert_all(
+        RoomMembership,
+        [
+          %{
+            id: Ecto.UUID.generate(),
+            room_id: room_id,
+            user_id: user_id,
+            role: :member,
+            last_read_at: now,
+            inserted_at: now,
+            updated_at: now
+          }
+        ],
+        on_conflict: :nothing
+      )
+
+    count == 1
   end
 
   @spec list_sidebar_rooms(binary()) :: [map()]
@@ -59,6 +89,7 @@ defmodule Freechat.Chat.Queries do
 
     latest_by_room = latest_message_timestamps(room_ids)
     peers_by_room = dm_peers(dm_room_ids, user_id)
+    unread_by_room = unread_message_counts(user_id, room_ids)
     mentions_by_room = unread_mention_counts(user_id, room_ids)
 
     memberships
@@ -66,6 +97,7 @@ defmodule Freechat.Chat.Queries do
       room = membership.room
       peer = Map.get(peers_by_room, room.id)
       latest_at = Map.get(latest_by_room, room.id)
+      unread_count = Map.get(unread_by_room, room.id, 0)
 
       %{
         id: room.id,
@@ -78,7 +110,8 @@ defmodule Freechat.Chat.Queries do
         role: membership.role,
         last_read_at: membership.last_read_at,
         latest_message_at: latest_at,
-        unread?: unread?(latest_at, membership.last_read_at),
+        unread?: unread_count > 0,
+        unread_count: unread_count,
         mention_count: Map.get(mentions_by_room, room.id, 0)
       }
     end)
@@ -103,13 +136,37 @@ defmodule Freechat.Chat.Queries do
   @spec get_member_room(binary(), binary()) ::
           {:ok, Room.t()} | {:error, :not_found | :unauthorized}
   def get_member_room(user_id, room_id) do
-    with {:ok, valid_room_id} <- cast_uuid(room_id),
-         %Room{} = room <- Repo.get(Room, valid_room_id),
-         %RoomMembership{} <- Repo.get_by(RoomMembership, room_id: room.id, user_id: user_id) do
-      {:ok, room}
-    else
-      :error -> {:error, :not_found}
-      nil -> {:error, :unauthorized}
+    case fetch_member_room(user_id, room_id) do
+      {:ok, room, _membership} -> {:ok, room}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @spec get_message(binary(), term()) ::
+          {:ok, Message.t()} | {:error, :not_found | :unauthorized}
+  def get_message(user_id, message_id) do
+    with {:ok, message} <- fetch_message(message_id),
+         {:ok, _membership} <- fetch_membership(message.room_id, user_id) do
+      {:ok, hydrate_message(message)}
+    end
+  end
+
+  @spec get_attachment_metadata(binary(), term()) ::
+          {:ok, MessageAttachment.t()} | {:error, :not_found | :unauthorized}
+  def get_attachment_metadata(user_id, attachment_id) do
+    with {:ok, attachment} <- fetch_attachment(attachment_id),
+         {:ok, _membership} <- fetch_membership(attachment.room_id, user_id) do
+      {:ok, attachment}
+    end
+  end
+
+  @spec get_attachment_with_blob(binary(), term()) ::
+          {:ok, MessageAttachment.t(), binary()} | {:error, :not_found | :unauthorized}
+  def get_attachment_with_blob(user_id, attachment_id) do
+    with {:ok, attachment} <- fetch_attachment(attachment_id),
+         {:ok, _membership} <- fetch_membership(attachment.room_id, user_id),
+         {:ok, blob} <- fetch_attachment_blob(attachment.id) do
+      {:ok, attachment, blob.data}
     end
   end
 
@@ -164,41 +221,42 @@ defmodule Freechat.Chat.Queries do
   @spec list_room_members(binary(), binary()) ::
           {:ok, [map()]} | {:error, :not_found | :unauthorized}
   def list_room_members(user_id, room_id) do
-    with {:ok, _room} <- get_member_room(user_id, room_id) do
-      members =
-        from(rm in RoomMembership,
-          join: u in assoc(rm, :user),
-          where: rm.room_id == ^room_id,
-          preload: [user: u]
-        )
-        |> Repo.all()
-        |> Enum.map(fn rm ->
-          %{user: rm.user, role: rm.role, joined_at: rm.inserted_at}
-        end)
-        |> Enum.sort_by(fn entry ->
-          {if(entry.role == :owner, do: 0, else: 1), entry.user.username}
-        end)
+    case get_member_room(user_id, room_id) do
+      {:ok, room} ->
+        members =
+          from(rm in RoomMembership,
+            join: u in assoc(rm, :user),
+            where: rm.room_id == ^room.id,
+            preload: [user: u]
+          )
+          |> Repo.all()
+          |> Enum.map(fn rm ->
+            %{user: rm.user, role: rm.role, joined_at: rm.inserted_at}
+          end)
+          |> Enum.sort_by(fn entry ->
+            {if(entry.role == :owner, do: 0, else: 1), entry.user.username}
+          end)
 
-      {:ok, members}
+        {:ok, members}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
-  @spec leave_room(binary(), binary()) ::
-          :ok
+  @spec leave_room(binary(), term()) ::
+          {:ok, binary()}
           | {:error, :not_found | :unauthorized | :cannot_leave_general | :cannot_leave_dm}
   def leave_room(user_id, room_id) do
-    with {:ok, room} <- get_member_room(user_id, room_id),
-         :ok <- ensure_leavable_room(room) do
-      Repo.transaction(fn ->
-        membership = Repo.get_by!(RoomMembership, room_id: room.id, user_id: user_id)
-        Repo.delete!(membership)
-        maybe_promote_next_owner(room.id, membership.role)
-        :ok
-      end)
-      |> case do
-        {:ok, :ok} -> :ok
-        {:error, reason} -> {:error, reason}
-      end
+    case cast_uuid_or_not_found(room_id) do
+      {:ok, valid_room_id} ->
+        Repo.transaction(
+          fn -> do_leave_room(user_id, valid_room_id) end,
+          mode: :immediate
+        )
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -218,7 +276,7 @@ defmodule Freechat.Chat.Queries do
         Repo.transaction(fn ->
           room = find_or_insert_dm_room!(dm_key, requester_id)
           insert_membership!(room.id, requester_id, :member)
-          insert_membership!(room.id, target.id, :member)
+          insert_membership!(room.id, target.id, :member, nil)
           {room, target}
         end)
         |> case do
@@ -231,43 +289,59 @@ defmodule Freechat.Chat.Queries do
   @spec update_room_topic(binary(), binary(), String.t() | nil) ::
           {:ok, Room.t()} | {:error, :not_found | :unauthorized | Ecto.Changeset.t()}
   def update_room_topic(user_id, room_id, topic) do
-    with {:ok, room} <- get_member_room(user_id, room_id) do
-      room
-      |> Room.topic_changeset(%{topic: topic})
-      |> Repo.update()
+    case get_member_room(user_id, room_id) do
+      {:ok, room} ->
+        room
+        |> Room.topic_changeset(%{topic: topic})
+        |> Repo.update()
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
   @spec list_messages(binary(), binary(), keyword()) ::
           {:ok, [Message.t()]} | {:error, :not_found | :unauthorized}
   def list_messages(user_id, room_id, opts \\ []) do
-    with {:ok, page} <- list_messages_page(user_id, room_id, opts) do
-      {:ok, page.messages}
+    case list_messages_page(user_id, room_id, opts) do
+      {:ok, page} -> {:ok, page.messages}
+      {:error, reason} -> {:error, reason}
     end
   end
 
   @spec list_messages_page(binary(), binary(), keyword()) ::
-          {:ok, %{messages: [Message.t()], has_more?: boolean()}}
+          {:ok,
+           %{messages: [Message.t()], has_more?: boolean(), last_read_at: DateTime.t() | nil}}
           | {:error, :not_found | :unauthorized}
   def list_messages_page(user_id, room_id, opts \\ []) do
-    limit = opts |> Keyword.get(:limit, 50) |> max(1)
+    opts = normalize_opts(opts)
+
+    limit =
+      opts
+      |> Keyword.get(:limit, @default_page_limit)
+      |> normalize_limit(@default_page_limit, @max_page_limit)
+
     before_id = Keyword.get(opts, :before_id)
+    before_inserted_at = Keyword.get(opts, :before_inserted_at)
 
-    with {:ok, _room} <- get_member_room(user_id, room_id) do
-      base_query =
-        from(m in Message,
-          where: m.room_id == ^room_id,
-          order_by: [desc: m.inserted_at, desc: m.id],
-          limit: ^(limit + 1),
-          preload: [:user]
-        )
+    case fetch_member_room(user_id, room_id) do
+      {:ok, room, membership} ->
+        base_query =
+          from(m in Message,
+            where: m.room_id == ^room.id,
+            order_by: [desc: m.inserted_at, desc: m.id],
+            limit: ^(limit + 1)
+          )
 
-      query = apply_before_cursor(base_query, room_id, before_id)
-      rows = Repo.all(query)
-      has_more? = length(rows) > limit
-      messages = rows |> Enum.take(limit) |> Enum.reverse()
+        query = apply_before_cursor(base_query, room.id, before_id, before_inserted_at)
+        rows = Repo.all(query)
+        has_more? = length(rows) > limit
+        messages = rows |> Enum.take(limit) |> Enum.reverse() |> hydrate_messages()
 
-      {:ok, %{messages: messages, has_more?: has_more?}}
+        {:ok, %{messages: messages, has_more?: has_more?, last_read_at: membership.last_read_at}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -278,96 +352,498 @@ defmodule Freechat.Chat.Queries do
         []
 
       fts_match ->
-        limit = opts |> Keyword.get(:limit, 25) |> min(100) |> max(1)
+        opts = normalize_opts(opts)
+
+        limit =
+          opts
+          |> Keyword.get(:limit, @default_search_limit)
+          |> normalize_limit(@default_search_limit, @max_search_limit)
+
         room_filter = opts |> Keyword.get(:room_id) |> valid_uuid_or_nil()
         execute_fts_search(user_id, fts_match, room_filter, limit)
     end
   end
 
-  @spec send_message(binary(), binary(), String.t(), Message.origin()) ::
-          {:ok, Message.t(), [binary()]}
-          | {:error, :not_found | :unauthorized | Ecto.Changeset.t()}
-  def send_message(user_id, room_id, body, origin) do
-    with {:ok, _room} <- get_member_room(user_id, room_id) do
-      Repo.transaction(fn ->
-        changeset =
-          Message.changeset(%Message{}, %{
-            room_id: room_id,
-            user_id: user_id,
-            body: body,
-            origin: origin
-          })
+  @spec send_message(binary(), term(), String.t() | nil, Message.origin(), keyword()) ::
+          {:ok, Message.t(), Room.t(), [map()]}
+          | {:error, :not_found | :unauthorized | :invalid_reply_target | Ecto.Changeset.t()}
+  def send_message(user_id, room_id, body, origin, opts \\ []) do
+    case cast_uuid_or_not_found(room_id) do
+      {:ok, valid_room_id} ->
+        Repo.transaction(
+          fn -> do_send_message(user_id, valid_room_id, body, origin, opts) end,
+          mode: :immediate
+        )
+        |> unwrap_send_result()
 
-        case Repo.insert(changeset) do
-          {:ok, message} ->
-            touch_last_read(room_id, user_id, message.inserted_at)
-            loaded = Repo.preload(message, :user)
-            member_ids = room_member_ids(room_id)
-            {loaded, member_ids}
-
-          {:error, failed_changeset} ->
-            Repo.rollback(failed_changeset)
-        end
-      end)
-      |> case do
-        {:ok, {message, member_ids}} -> {:ok, message, member_ids}
-        {:error, reason} -> {:error, reason}
-      end
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
-  @spec edit_message(binary(), binary(), String.t()) ::
-          {:ok, Message.t()}
+  @spec edit_message(binary(), term(), String.t() | nil) ::
+          {:ok, Message.t(), [Message.t()]}
           | {:error, :not_found | :unauthorized | :forbidden | Ecto.Changeset.t()}
   def edit_message(user_id, message_id, new_body) do
-    with {:ok, valid_id} <- cast_uuid(message_id),
-         %Message{} = message <- Repo.get(Message, valid_id),
-         {:ok, _room} <- get_member_room(user_id, message.room_id),
-         :ok <- ensure_author(message, user_id) do
-      case message |> Message.edit_changeset(%{body: new_body}) |> Repo.update() do
-        {:ok, updated} -> {:ok, Repo.preload(updated, :user)}
-        {:error, changeset} -> {:error, changeset}
-      end
-    else
-      :error -> {:error, :not_found}
-      nil -> {:error, :not_found}
-      {:error, reason} -> {:error, reason}
+    case cast_uuid_or_not_found(message_id) do
+      {:ok, valid_id} ->
+        Repo.transaction(
+          fn -> do_edit_message(user_id, valid_id, new_body) end,
+          mode: :immediate
+        )
+        |> unwrap_edit_result()
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
-  @spec delete_message(binary(), binary()) ::
-          {:ok, %{id: binary(), room_id: binary()}}
+  @spec delete_message(binary(), term()) ::
+          {:ok, Message.t(), [Message.t()], [map()]}
           | {:error, :not_found | :unauthorized | :forbidden}
   def delete_message(user_id, message_id) do
-    with {:ok, valid_id} <- cast_uuid(message_id),
-         %Message{} = message <- Repo.get(Message, valid_id),
-         %RoomMembership{} = membership <-
-           Repo.get_by(RoomMembership, room_id: message.room_id, user_id: user_id),
-         :ok <- ensure_deletable(message, membership) do
-      {:ok, deleted} = Repo.delete(message)
-      {:ok, %{id: deleted.id, room_id: deleted.room_id}}
-    else
-      :error -> {:error, :not_found}
-      nil -> {:error, :not_found}
-      {:error, reason} -> {:error, reason}
+    Repo.transaction(
+      fn -> do_delete_message(user_id, message_id) end,
+      mode: :immediate
+    )
+    |> unwrap_delete_result()
+  end
+
+  @spec toggle_reaction(binary(), term(), term()) ::
+          {:ok, Message.t(), :added | :removed}
+          | {:error,
+             :not_found
+             | :unauthorized
+             | :invalid_emoji
+             | :too_many_reactions
+             | Ecto.Changeset.t()}
+  def toggle_reaction(user_id, message_id, raw_emoji) do
+    with {:ok, valid_id} <- cast_uuid_or_not_found(message_id),
+         {:ok, emoji} <- Emojis.normalize(raw_emoji) do
+      Repo.transaction(
+        fn -> do_toggle_reaction(user_id, valid_id, emoji) end,
+        mode: :immediate
+      )
+      |> unwrap_reaction_result()
     end
   end
 
-  @spec mark_room_read(binary(), binary()) :: :ok | {:error, :not_found | :unauthorized}
+  @spec mark_room_read(binary(), binary()) ::
+          {:ok, binary()} | {:error, :not_found | :unauthorized}
   def mark_room_read(user_id, room_id) do
-    with {:ok, _room} <- get_member_room(user_id, room_id) do
-      latest =
-        from(m in Message,
-          where: m.room_id == ^room_id,
-          select: type(max(m.inserted_at), :utc_datetime_usec)
-        )
-        |> Repo.one()
+    case get_member_room(user_id, room_id) do
+      {:ok, room} ->
+        latest =
+          from(m in Message,
+            where: m.room_id == ^room.id,
+            select: type(max(m.inserted_at), :utc_datetime_usec)
+          )
+          |> Repo.one()
 
-      now = DateTime.utc_now()
-      read_at = max_datetime(now, latest)
-      touch_last_read(room_id, user_id, read_at)
-      :ok
+        now = DateTime.utc_now()
+        read_at = max_datetime(now, latest)
+        touch_last_read(room.id, user_id, read_at)
+        {:ok, room.id}
+
+      {:error, reason} ->
+        {:error, reason}
     end
+  end
+
+  @spec hydrate_messages([Message.t()]) :: [Message.t()]
+  def hydrate_messages([]), do: []
+
+  def hydrate_messages(messages) when is_list(messages) do
+    preloaded =
+      Repo.preload(messages, [
+        :user,
+        {:attachments, attachments_preload_query()},
+        reply_to: [:user, {:attachments, attachments_preload_query()}]
+      ])
+
+    summaries_by_msg =
+      preloaded
+      |> Enum.map(& &1.id)
+      |> reaction_summaries_by_message()
+
+    Enum.map(preloaded, fn msg ->
+      %{msg | reaction_summaries: Map.get(summaries_by_msg, msg.id, [])}
+    end)
+  end
+
+  @spec hydrate_message(Message.t()) :: Message.t()
+  def hydrate_message(%Message{} = message) do
+    [hydrated] = hydrate_messages([message])
+    hydrated
+  end
+
+  defp do_leave_room(user_id, room_id) do
+    with {:ok, room, membership} <- fetch_member_room(user_id, room_id),
+         :ok <- ensure_leavable_room(room),
+         {:ok, _deleted} <- Repo.delete(membership) do
+      maybe_promote_next_owner(room.id, membership.role)
+      room.id
+    else
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp do_send_message(user_id, room_id, body, origin, opts) do
+    opts = normalize_opts(opts)
+    reply_to_id = Keyword.get(opts, :reply_to_id)
+    attachments = Keyword.get(opts, :attachments, [])
+
+    with {:ok, room, _membership} <- fetch_member_room(user_id, room_id),
+         {:ok, reply_target} <- validate_reply_target(room.id, reply_to_id),
+         {:ok, message} <-
+           insert_message_record(user_id, room.id, body, origin, reply_target, attachments != []) do
+      insert_message_attachments!(message, attachments)
+      touch_last_read(room.id, user_id, message.inserted_at)
+      loaded = hydrate_message(message)
+      members = room_members_summary(room.id)
+      {loaded, room, members}
+    else
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp unwrap_send_result({:ok, {message, room, members}}), do: {:ok, message, room, members}
+  defp unwrap_send_result({:error, reason}), do: {:error, reason}
+
+  defp validate_reply_target(_room_id, nil), do: {:ok, nil}
+
+  defp validate_reply_target(room_id, reply_to_id) do
+    with {:ok, valid_id} <- cast_uuid(reply_to_id),
+         %Message{} = target <- Repo.get_by(Message, id: valid_id, room_id: room_id) do
+      {:ok, target}
+    else
+      _ -> {:error, :invalid_reply_target}
+    end
+  end
+
+  defp insert_message_record(user_id, room_id, body, origin, reply_target, has_attachments?) do
+    reply_to_id = if reply_target, do: reply_target.id, else: nil
+
+    %Message{}
+    |> Message.changeset(
+      %{
+        room_id: room_id,
+        user_id: user_id,
+        body: body,
+        origin: origin,
+        reply_to_id: reply_to_id
+      },
+      has_attachments?: has_attachments?
+    )
+    |> Repo.insert()
+  end
+
+  defp insert_message_attachments!(_message, []), do: :ok
+
+  defp insert_message_attachments!(%Message{} = message, attachments) do
+    Enum.each(attachments, &insert_single_attachment!(message, &1))
+  end
+
+  defp insert_single_attachment!(%Message{} = message, att) do
+    attachment_attrs = %{
+      message_id: message.id,
+      room_id: message.room_id,
+      user_id: message.user_id,
+      filename: att.filename,
+      content_type: att.content_type,
+      byte_size: att.byte_size,
+      width: att.width,
+      height: att.height,
+      sha256: att.sha256
+    }
+
+    case %MessageAttachment{} |> MessageAttachment.changeset(attachment_attrs) |> Repo.insert() do
+      {:ok, %MessageAttachment{} = inserted} ->
+        insert_attachment_blob!(inserted.id, att.data)
+
+      {:error, changeset} ->
+        Repo.rollback(changeset)
+    end
+  end
+
+  defp insert_attachment_blob!(attachment_id, data) do
+    case %AttachmentBlob{}
+         |> AttachmentBlob.changeset(%{attachment_id: attachment_id, data: data})
+         |> Repo.insert() do
+      {:ok, _blob} -> :ok
+      {:error, changeset} -> Repo.rollback(changeset)
+    end
+  end
+
+  defp do_edit_message(user_id, message_id, new_body) do
+    with {:ok, message} <- fetch_message(message_id),
+         {:ok, _membership} <- fetch_membership(message.room_id, user_id),
+         :ok <- ensure_author(message, user_id),
+         {:ok, updated} <- update_message_body(message, new_body) do
+      hydrated = hydrate_message(updated)
+
+      affected_children =
+        updated.id |> bounded_child_reply_ids() |> load_hydrated_messages_by_ids()
+
+      {hydrated, affected_children}
+    else
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp unwrap_edit_result({:ok, {updated, affected_children}}),
+    do: {:ok, updated, affected_children}
+
+  defp unwrap_edit_result({:error, reason}), do: {:error, reason}
+
+  defp bounded_child_reply_ids(parent_id) do
+    from(m in Message,
+      where: m.reply_to_id == ^parent_id,
+      order_by: [desc: m.inserted_at, desc: m.id],
+      limit: @max_edit_reply_refresh,
+      select: m.id
+    )
+    |> Repo.all()
+  end
+
+  defp update_message_body(message, new_body) do
+    has_attachments? = message_has_attachments?(message.id)
+
+    message
+    |> Message.edit_changeset(%{body: new_body}, has_attachments?: has_attachments?)
+    |> Repo.update()
+  end
+
+  defp do_delete_message(user_id, message_id) do
+    with {:ok, message} <- fetch_message(message_id),
+         {:ok, membership} <- fetch_membership(message.room_id, user_id),
+         :ok <- ensure_deletable(message, membership) do
+      perform_message_delete(message)
+    else
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp perform_message_delete(message) do
+    child_ids = child_reply_ids(message.id)
+    mark_replies_deleted(child_ids)
+    {:ok, deleted} = Repo.delete(message)
+    affected_children = load_hydrated_messages_by_ids(child_ids)
+    members = room_members_summary(deleted.room_id)
+    {deleted, affected_children, members}
+  end
+
+  defp unwrap_delete_result({:ok, {deleted, affected_children, members}}),
+    do: {:ok, deleted, affected_children, members}
+
+  defp unwrap_delete_result({:error, reason}), do: {:error, reason}
+
+  defp child_reply_ids(parent_id) do
+    from(m in Message,
+      where: m.reply_to_id == ^parent_id,
+      order_by: [asc: m.inserted_at, asc: m.id],
+      select: m.id
+    )
+    |> Repo.all()
+  end
+
+  defp mark_replies_deleted([]), do: :ok
+
+  defp mark_replies_deleted(child_ids) do
+    from(m in Message, where: m.id in ^child_ids)
+    |> Repo.update_all(set: [reply_to_deleted: true, reply_to_id: nil])
+
+    :ok
+  end
+
+  defp load_hydrated_messages_by_ids([]), do: []
+
+  defp load_hydrated_messages_by_ids(ids) do
+    from(m in Message,
+      where: m.id in ^ids,
+      order_by: [asc: m.inserted_at, asc: m.id]
+    )
+    |> Repo.all()
+    |> hydrate_messages()
+  end
+
+  defp do_toggle_reaction(user_id, message_id, emoji) do
+    with {:ok, message} <- fetch_message(message_id),
+         {:ok, _membership} <- fetch_membership(message.room_id, user_id) do
+      apply_reaction_toggle(message, user_id, emoji)
+    else
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp unwrap_reaction_result({:ok, {message, action}}), do: {:ok, message, action}
+  defp unwrap_reaction_result({:error, reason}), do: {:error, reason}
+
+  defp apply_reaction_toggle(message, user_id, emoji) do
+    {deleted_count, _} =
+      from(r in MessageReaction,
+        where: r.message_id == ^message.id and r.user_id == ^user_id and r.emoji == ^emoji
+      )
+      |> Repo.delete_all()
+
+    if deleted_count > 0 do
+      {hydrate_message(message), :removed}
+    else
+      insert_reaction_within_limit(message, user_id, emoji)
+    end
+  end
+
+  defp insert_reaction_within_limit(message, user_id, emoji) do
+    distinct_emojis = distinct_message_emojis(message.id)
+
+    if emoji in distinct_emojis or length(distinct_emojis) < @max_distinct_reactions do
+      insert_reaction_row(message, user_id, emoji)
+    else
+      Repo.rollback(:too_many_reactions)
+    end
+  end
+
+  defp insert_reaction_row(message, user_id, emoji) do
+    changeset =
+      MessageReaction.changeset(%MessageReaction{}, %{
+        message_id: message.id,
+        user_id: user_id,
+        emoji: emoji
+      })
+
+    case Repo.insert(changeset) do
+      {:ok, _reaction} ->
+        {hydrate_message(message), :added}
+
+      {:error, changeset} ->
+        handle_reaction_insert_error(message, changeset)
+    end
+  end
+
+  defp handle_reaction_insert_error(message, changeset) do
+    if unique_constraint_error?(changeset) do
+      {hydrate_message(message), :added}
+    else
+      Repo.rollback(changeset)
+    end
+  end
+
+  defp distinct_message_emojis(message_id) do
+    from(r in MessageReaction,
+      where: r.message_id == ^message_id,
+      distinct: true,
+      select: r.emoji
+    )
+    |> Repo.all()
+  end
+
+  defp unique_constraint_error?(%Ecto.Changeset{errors: errors}) do
+    Enum.any?(errors, fn {_field, {_msg, opts}} -> opts[:constraint] == :unique end)
+  end
+
+  defp attachments_preload_query do
+    from(a in MessageAttachment, order_by: [asc: a.inserted_at, asc: a.id])
+  end
+
+  defp reaction_summaries_by_message([]), do: %{}
+
+  defp reaction_summaries_by_message(message_ids) do
+    from(r in MessageReaction,
+      join: u in assoc(r, :user),
+      where: r.message_id in ^message_ids,
+      order_by: [asc: r.inserted_at, asc: r.id],
+      select: {r.message_id, r.emoji, r.user_id, u.username}
+    )
+    |> Repo.all()
+    |> Enum.group_by(&elem(&1, 0))
+    |> Map.new(fn {msg_id, rows} -> {msg_id, build_reaction_summaries(rows)} end)
+  end
+
+  defp build_reaction_summaries(rows) do
+    {order_rev, grouped} = Enum.reduce(rows, {[], %{}}, &accumulate_reaction_row/2)
+
+    order_rev
+    |> Enum.reverse()
+    |> Enum.map(fn emoji ->
+      entry = Map.fetch!(grouped, emoji)
+
+      %{
+        entry
+        | user_ids: Enum.reverse(entry.user_ids),
+          usernames: Enum.reverse(entry.usernames)
+      }
+    end)
+  end
+
+  defp accumulate_reaction_row({_msg_id, emoji, user_id, username}, {order, acc}) do
+    case Map.fetch(acc, emoji) do
+      {:ok, entry} ->
+        updated = %{
+          entry
+          | count: entry.count + 1,
+            user_ids: [user_id | entry.user_ids],
+            usernames: [username | entry.usernames]
+        }
+
+        {order, Map.put(acc, emoji, updated)}
+
+      :error ->
+        entry = %{emoji: emoji, count: 1, user_ids: [user_id], usernames: [username]}
+        {[emoji | order], Map.put(acc, emoji, entry)}
+    end
+  end
+
+  defp fetch_member_room(user_id, room_id) do
+    with {:ok, room} <- fetch_room(room_id),
+         {:ok, membership} <- fetch_membership(room.id, user_id) do
+      {:ok, room, membership}
+    end
+  end
+
+  defp fetch_room(room_id) do
+    with {:ok, valid_id} <- cast_uuid(room_id),
+         %Room{} = room <- Repo.get(Room, valid_id) do
+      {:ok, room}
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp fetch_message(message_id) do
+    with {:ok, valid_id} <- cast_uuid(message_id),
+         %Message{} = message <- Repo.get(Message, valid_id) do
+      {:ok, message}
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp fetch_attachment(attachment_id) do
+    with {:ok, valid_id} <- cast_uuid(attachment_id),
+         %MessageAttachment{} = attachment <- Repo.get(MessageAttachment, valid_id) do
+      {:ok, attachment}
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp fetch_attachment_blob(attachment_id) do
+    case Repo.get_by(AttachmentBlob, attachment_id: attachment_id) do
+      %AttachmentBlob{} = blob -> {:ok, blob}
+      nil -> {:error, :not_found}
+    end
+  end
+
+  defp fetch_membership(room_id, user_id) do
+    case Repo.get_by(RoomMembership, room_id: room_id, user_id: user_id) do
+      %RoomMembership{} = membership -> {:ok, membership}
+      nil -> {:error, :unauthorized}
+    end
+  end
+
+  defp message_has_attachments?(message_id) do
+    from(a in MessageAttachment, where: a.message_id == ^message_id)
+    |> Repo.exists?()
   end
 
   defp execute_fts_search(user_id, fts_match, room_filter, limit) do
@@ -402,9 +878,10 @@ defmodule Freechat.Chat.Queries do
     messages_by_id =
       from(m in Message,
         where: m.id in ^message_ids,
-        preload: [:user, :room]
+        preload: [:room]
       )
       |> Repo.all()
+      |> hydrate_messages()
       |> Map.new(&{&1.id, &1})
 
     dm_room_ids =
@@ -437,33 +914,80 @@ defmodule Freechat.Chat.Queries do
   end
 
   defp build_fts_query(raw_query) when is_binary(raw_query) do
-    tokens =
-      ~r/[[:alnum:]_]+/u
-      |> Regex.scan(raw_query)
-      |> List.flatten()
-      |> Enum.take(10)
+    if String.valid?(raw_query) do
+      tokens =
+        ~r/[[:alnum:]_]+/u
+        |> Regex.scan(raw_query)
+        |> List.flatten()
+        |> Enum.take(10)
 
-    case tokens do
-      [] -> nil
-      list -> Enum.map_join(list, " AND ", fn tok -> ~s("#{tok}"*) end)
+      case tokens do
+        [] -> nil
+        list -> Enum.map_join(list, " AND ", fn tok -> ~s("#{tok}"*) end)
+      end
+    else
+      nil
     end
   end
 
   defp build_fts_query(_), do: nil
 
-  defp apply_before_cursor(query, _room_id, nil), do: query
+  defp apply_before_cursor(query, _room_id, nil, nil), do: query
 
-  defp apply_before_cursor(query, room_id, before_id) do
-    with {:ok, valid_id} <- cast_uuid(before_id),
-         %Message{} = cursor <- Repo.get_by(Message, id: valid_id, room_id: room_id) do
-      from(m in query,
-        where:
-          m.inserted_at < ^cursor.inserted_at or
-            (m.inserted_at == ^cursor.inserted_at and m.id < ^cursor.id)
-      )
-    else
-      _ -> query
+  defp apply_before_cursor(query, room_id, before_id, before_inserted_at) do
+    case fetch_cursor_message(room_id, before_id) do
+      %Message{inserted_at: inserted_at, id: cursor_id} ->
+        filter_before_timestamp_and_id(query, inserted_at, cursor_id)
+
+      nil ->
+        apply_deleted_before_cursor(query, before_id, before_inserted_at)
     end
+  end
+
+  defp fetch_cursor_message(_room_id, nil), do: nil
+
+  defp fetch_cursor_message(room_id, before_id) do
+    case cast_uuid(before_id) do
+      {:ok, valid_id} -> Repo.get_by(Message, id: valid_id, room_id: room_id)
+      :error -> nil
+    end
+  end
+
+  defp apply_deleted_before_cursor(query, before_id, %DateTime{} = before_inserted_at) do
+    case cast_uuid(before_id) do
+      {:ok, valid_id} ->
+        filter_before_timestamp_and_id(query, before_inserted_at, valid_id)
+
+      :error ->
+        from(m in query, where: m.inserted_at < ^before_inserted_at)
+    end
+  end
+
+  defp apply_deleted_before_cursor(query, _before_id, _before_inserted_at) do
+    from(m in query, where: false)
+  end
+
+  defp filter_before_timestamp_and_id(query, inserted_at, cursor_id) do
+    from(m in query,
+      where:
+        m.inserted_at < ^inserted_at or
+          (m.inserted_at == ^inserted_at and m.id < ^cursor_id)
+    )
+  end
+
+  defp unread_message_counts(_user_id, []), do: %{}
+
+  defp unread_message_counts(user_id, room_ids) do
+    from(m in Message,
+      join: rm in RoomMembership,
+      on: rm.room_id == m.room_id and rm.user_id == ^user_id,
+      where: m.room_id in ^room_ids and m.user_id != ^user_id,
+      where: is_nil(rm.last_read_at) or m.inserted_at > rm.last_read_at,
+      group_by: m.room_id,
+      select: {m.room_id, count(m.id)}
+    )
+    |> Repo.all()
+    |> Map.new()
   end
 
   defp unread_mention_counts(_user_id, []), do: %{}
@@ -545,15 +1069,13 @@ defmodule Freechat.Chat.Queries do
     end
   end
 
-  defp insert_membership!(room_id, user_id, role) do
-    now = DateTime.utc_now()
-
+  defp insert_membership!(room_id, user_id, role, last_read_at \\ DateTime.utc_now()) do
     %RoomMembership{}
     |> RoomMembership.changeset(%{
       room_id: room_id,
       user_id: user_id,
       role: role,
-      last_read_at: now
+      last_read_at: last_read_at
     })
     |> Repo.insert!(on_conflict: :nothing)
   end
@@ -565,10 +1087,11 @@ defmodule Freechat.Chat.Queries do
     |> Repo.update_all(set: [last_read_at: timestamp])
   end
 
-  defp room_member_ids(room_id) do
+  defp room_members_summary(room_id) do
     from(rm in RoomMembership,
+      join: u in assoc(rm, :user),
       where: rm.room_id == ^room_id,
-      select: rm.user_id
+      select: %{id: u.id, username: u.username}
     )
     |> Repo.all()
   end
@@ -598,7 +1121,7 @@ defmodule Freechat.Chat.Queries do
   end
 
   defp find_channel(room_id_or_name) when is_binary(room_id_or_name) do
-    case Ecto.UUID.cast(room_id_or_name) do
+    case cast_uuid(room_id_or_name) do
       {:ok, uuid} ->
         Repo.get(Room, uuid)
 
@@ -632,8 +1155,14 @@ defmodule Freechat.Chat.Queries do
   defp ensure_channel_invitable(%Room{kind: kind}) when kind in [:public, :private], do: :ok
   defp ensure_channel_invitable(%Room{kind: :dm}), do: {:error, :dm_not_invitable}
 
-  defp cast_uuid(id) when is_binary(id), do: Ecto.UUID.cast(id)
-  defp cast_uuid(_), do: :error
+  defp cast_uuid(id), do: UUID.cast(id)
+
+  defp cast_uuid_or_not_found(id) do
+    case cast_uuid(id) do
+      {:ok, uuid} -> {:ok, uuid}
+      :error -> {:error, :not_found}
+    end
+  end
 
   defp valid_uuid_or_nil(id) do
     case cast_uuid(id) do
@@ -651,12 +1180,15 @@ defmodule Freechat.Chat.Queries do
   defp sidebar_sort_key(%{name: "random"}), do: {1, "random"}
   defp sidebar_sort_key(%{name: name}), do: {2, name}
 
-  defp unread?(nil, _last_read_at), do: false
-  defp unread?(_latest_at, nil), do: true
-
-  defp unread?(latest_at, last_read_at) do
-    DateTime.compare(latest_at, last_read_at) == :gt
+  defp normalize_opts(opts) do
+    if Keyword.keyword?(opts), do: opts, else: []
   end
+
+  defp normalize_limit(limit, _default, max_limit) when is_integer(limit) do
+    limit |> max(1) |> min(max_limit)
+  end
+
+  defp normalize_limit(_invalid, default, _max_limit), do: default
 
   defp max_datetime(dt, nil), do: dt
 
