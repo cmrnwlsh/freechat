@@ -165,19 +165,21 @@ defmodule Freechat.E2E.WebHelpers do
         ArgumentError -> nil
       end
 
-    if is_atom(atom_name) and not is_nil(atom_name) do
-      try do
-        file_input(lv, container_selector, atom_name, entries)
-      rescue
-        e in RuntimeError ->
-          if String.contains?(Exception.message(e), "no uploads allowed for") do
-            file_input(lv, container_selector, raw_name, entries)
-          else
-            reraise e, __STACKTRACE__
-          end
-      end
-    else
-      file_input(lv, container_selector, raw_name, entries)
+    case atom_name do
+      nil ->
+        file_input(lv, container_selector, raw_name, entries)
+
+      atom ->
+        try do
+          file_input(lv, container_selector, atom, entries)
+        rescue
+          e in RuntimeError ->
+            if String.contains?(Exception.message(e), "no uploads allowed for") do
+              file_input(lv, container_selector, raw_name, entries)
+            else
+              reraise e, __STACKTRACE__
+            end
+        end
     end
   end
 
@@ -796,15 +798,11 @@ defmodule Freechat.E2E.WebHelpers do
       List.keyfind(attrs, "role", 0) == {"role", "button"}
   end
 
-  defp interactive_node?(_), do: false
-
   defp action_control_node?({tag, attrs, _children}) do
     tag == "button" or
       List.keymember?(attrs, "phx-click", 0) or
       List.keyfind(attrs, "role", 0) == {"role", "button"}
   end
-
-  defp action_control_node?(_), do: false
 
   defp has_interactive_descendant?({_tag, _attrs, children}) do
     Enum.any?(children, fn

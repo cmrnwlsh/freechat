@@ -61,8 +61,35 @@ jobs:
       - name: Run Credo strict checks
         run: mix credo --strict
 
+      - name: Build assets
+        run: |
+          mix assets.setup
+          mix assets.build
+
       - name: Run tests
         run: mix test
 
       - name: Run E2E tests
         run: mix test e2e/*_e2e.exs
+
+      - name: Set up Chrome & ChromeDriver
+        id: setup-chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+          install-chromedriver: true
+          install-dependencies: true
+
+      - name: Run browser tests
+        env:
+          CHROME_BINARY: ${{ steps.setup-chrome.outputs.chrome-path }}
+          CHROMEDRIVER_PATH: ${{ steps.setup-chrome.outputs.chromedriver-path }}
+        run: mix test --only browser
+
+      - name: Upload Wallaby failure screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wallaby-screenshots
+          path: tmp/wallaby_screenshots
+          if-no-files-found: ignore
