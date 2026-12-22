@@ -3091,4 +3091,107 @@ defmodule FreechatWeb.ChatLiveTest do
       assert has_element?(lv_bob, "#delete-msg-#{alice_msg.id}")
     end
   end
+
+  describe "ChatLive hardening: DM modal guards, active-room re-patch, and coalesced refreshes" do
+    test "hides topic and invite buttons in DMs and rejects opening those modals", %{conn: conn} do
+      Chat.ensure_default_rooms!()
+      alice = create_user!("dm_guard_alice")
+      bob = create_user!("dm_guard_bob")
+      alice_scope = Scope.for_user(alice)
+      {:ok, dm} = Chat.get_or_create_dm(alice_scope, bob.username)
+
+      {:ok, lv, _html} = conn |> log_in_user(alice) |> live(~p"/rooms/#{dm.id}")
+
+      refute has_element?(lv, "#edit-topic-btn")
+      refute has_element?(lv, "#invite-member-btn")
+
+      render_hook(lv, "open_modal", %{"modal" => "edit_topic"})
+      refute has_element?(lv, "#chat-modal")
+
+      render_hook(lv, "open_modal", %{"modal" => "invite"})
+      refute has_element?(lv, "#chat-modal")
+
+      assert has_element?(lv, "#open-members-btn")
+      lv |> element("#open-members-btn") |> render_click()
+      assert has_element?(lv, "#chat-modal")
+    end
+
+    test "re-patching the already-active room preserves reply bar and composer state", %{
+      conn: conn
+    } do
+      [general, _random] = Chat.ensure_default_rooms!()
+      alice = create_user!("repatch_alice")
+      alice_scope = Scope.for_user(alice)
+      {:ok, msg} = Chat.send_message(alice_scope, general.id, "keep my reply target", :web)
+
+      {:ok, lv, _html} = conn |> log_in_user(alice) |> live(~p"/rooms/#{general.id}")
+
+      lv |> element("#reply-msg-#{msg.id}") |> render_click()
+      assert has_element?(lv, "#reply-banner")
+
+      lv |> element("#sidebar-room-#{general.id} a") |> render_click()
+      assert has_element?(lv, "#reply-banner")
+    end
+
+    test "coalesces bursts of queued sidebar refresh signals into one sidebar query", %{
+      conn: conn
+    } do
+      [_general, random] = Chat.ensure_default_rooms!()
+      alice = create_user!("coalesce_alice")
+      bob = create_user!("coalesce_bob")
+      bob_scope = Scope.for_user(bob)
+
+      {:ok, lv, _html} = conn |> log_in_user(alice) |> live(~p"/")
+      lv_pid = lv.pid
+      parent = self()
+      handler_id = "sidebar-coalesce-#{System.unique_integer([:positive])}"
+
+      :ok =
+        :telemetry.attach(
+          handler_id,
+          [:freechat, :repo, :query],
+          fn _event, _measurements, metadata, _config ->
+            query = Map.get(metadata, :query, "")
+
+            if self() == lv_pid and query =~ "room_memberships" and query =~ "rooms" do
+              send(parent, :sidebar_query)
+            end
+          end,
+          nil
+        )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      {:ok, _} = Chat.send_message(bob_scope, random.id, "unread burst message", :web)
+      _ = render(lv)
+      _ = drain_sidebar_query_count(0)
+
+      :sys.suspend(lv_pid)
+
+      try do
+        now = DateTime.utc_now()
+
+        for _ <- 1..8 do
+          send(lv_pid, {:room_activity, random.id, now})
+          send(lv_pid, {:room_unread_updated, random.id})
+        end
+      after
+        :sys.resume(lv_pid)
+      end
+
+      _ = render(lv)
+      assert has_element?(lv, "#sidebar-room-#{random.id} [data-role='unread-badge']", "1")
+
+      query_count = drain_sidebar_query_count(0)
+      assert query_count == 1
+    end
+  end
+
+  defp drain_sidebar_query_count(count) do
+    receive do
+      :sidebar_query -> drain_sidebar_query_count(count + 1)
+    after
+      0 -> count
+    end
+  end
 end

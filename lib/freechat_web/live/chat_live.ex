@@ -1,11 +1,9 @@
 defmodule FreechatWeb.ChatLive do
   @moduledoc """
-  3-column real-time Phoenix LiveView chat workspace sharing channels, DMs,
-  reactions, threaded replies, unread tracking, browser notifications, live
-  profile/status sync, FTS5 search, edits/deletes with two-step confirmation,
-  auto-growing composer with `@username` mention autocomplete, image uploads
-  with full-screen lightbox, typing indicators, and `Phoenix.Presence`
-  (`web` / `ssh`) with the SSH TUI.
+  Unified real-time chat workspace LiveView supporting channels, DMs, FTS5
+  search, keyset pagination, unread dividers, browser notifications toggle,
+  typing indicators, emoji reactions, reply quotes, image uploads with
+  full-screen lightbox, and `Phoenix.Presence` synchronized across Web and SSH.
   """
 
   use FreechatWeb, :live_view
@@ -14,20 +12,23 @@ defmodule FreechatWeb.ChatLive do
   import FreechatWeb.ComposerComponents
   import FreechatWeb.MessageComponents
 
-  alias Ecto.Changeset
   alias Freechat.Accounts
   alias Freechat.Accounts.User
   alias Freechat.Chat
   alias Freechat.Chat.Message
-  alias Freechat.Chat.MessageAttachment
   alias Freechat.Chat.Room
+  alias FreechatWeb.ChatLive.MessageActions
+  alias FreechatWeb.ChatLive.ModalComponent
+  alias FreechatWeb.ChatLive.Uploads
   alias FreechatWeb.Presence
+  alias FreechatWeb.ProfileSync
   alias Phoenix.PubSub
   alias Phoenix.Socket.Broadcast
 
   @page_limit 50
   @typing_throttle_ms 2_000
   @typing_ttl_ms 4_000
+  @max_sidebar_drain 500
 
   @impl true
   def mount(_params, _session, socket) do
@@ -41,17 +42,16 @@ defmodule FreechatWeb.ChatLive do
       {:ok, _} = Presence.track_session(self(), scope.user, :web)
     end
 
-    rooms = Chat.list_sidebar_rooms(scope)
-    discoverable_rooms = Chat.list_discoverable_public_rooms(scope)
-
     {:ok,
      socket
      |> assign(:current_user, scope.user)
-     |> assign(:discoverable_rooms, discoverable_rooms)
+     |> assign(:rooms, [])
+     |> assign(:discoverable_rooms, Chat.list_discoverable_public_rooms(scope))
      |> assign(:online_users, Presence.list_online_users())
      |> assign(:active_room_id, nil)
      |> assign(:active_room, nil)
      |> assign(:active_entry, nil)
+     |> assign(:page_title, "Chat")
      |> assign(:tab_visible, initial_tab_visible(socket))
      |> assign(:has_more_messages, false)
      |> assign(:oldest_message_id, nil)
@@ -64,54 +64,32 @@ defmodule FreechatWeb.ChatLive do
      |> assign(:unread_divider_message_id, nil)
      |> assign(:typing_users, %{})
      |> assign(:last_typing_sent_at, nil)
+     |> assign(:last_sent_message_id, nil)
+     |> assign(:last_deleted_message_id, nil)
      |> assign(:room_members, [])
      |> assign(:mention_candidates, [])
      |> assign(:mention_candidates_json, "[]")
      |> assign(:composer_reset_seq, 0)
      |> assign(:consumed_upload_refs, MapSet.new())
-     |> assign(:user_profile_versions, initial_profile_versions(scope.user, rooms))
-     |> assign(:search_results, [])
+     |> assign(:user_profile_versions, ProfileSync.initial_versions(scope.user, []))
      |> assign(:modal, nil)
-     |> assign(:modal_error, nil)
      |> assign(:mobile_drawer, nil)
      |> assign(:message_form, to_form(%{"body" => ""}, as: "message"))
      |> assign(:edit_form, to_form(%{"body" => ""}, as: "edit"))
-     |> assign(:search_form, to_form(%{"query" => ""}, as: "search"))
-     |> assign(
-       :channel_form,
-       to_form(%{"name" => "", "topic" => "", "kind" => "public"}, as: "channel")
-     )
-     |> assign(:dm_form, to_form(%{"username" => ""}, as: "dm"))
-     |> assign(:invite_form, to_form(%{"username" => ""}, as: "invite"))
-     |> assign(:topic_form, to_form(%{"topic" => ""}, as: "topic"))
-     |> allow_upload(:images,
-       accept: ~w(.png .jpg .jpeg .gif .webp),
-       max_entries: 4,
-       max_file_size: max_image_upload_bytes(),
-       auto_upload: true,
-       validator: &validate_upload_entry/1
-     )
-     |> assign_rooms_and_title(rooms)
+     |> allow_upload(:images, Uploads.upload_options())
      |> stream(:messages, [])}
   end
 
   @impl true
   def handle_params(params, _uri, socket) do
     scope = socket.assigns.current_scope
-    rooms = Chat.list_sidebar_rooms(scope)
+    room_id = params["room_id"]
 
-    case resolve_target_room(scope, params["room_id"], rooms) do
-      {:ok, room_id} ->
-        {:noreply, activate_room(socket, scope, room_id)}
-
-      {:error, :redirect_home} ->
-        {:noreply,
-         socket
-         |> put_flash(:error, "Room not found or access denied.")
-         |> push_patch(to: ~p"/")}
-
-      :empty ->
-        {:noreply, socket |> clear_active_room() |> assign_rooms_and_title(rooms)}
+    if active_room_repatch?(socket, room_id) do
+      {:noreply, handle_active_room_repatch(socket, scope)}
+    else
+      rooms = Chat.list_sidebar_rooms(scope)
+      handle_room_transition(socket, scope, room_id, rooms)
     end
   end
 
@@ -227,19 +205,15 @@ defmodule FreechatWeb.ChatLive do
         />
       </div>
 
-      <.chat_modal
+      <.live_component
         :if={@modal}
+        module={ModalComponent}
+        id="chat-modal-component"
         modal={@modal}
-        modal_error={@modal_error}
-        channel_form={@channel_form}
-        dm_form={@dm_form}
-        invite_form={@invite_form}
-        topic_form={@topic_form}
-        search_form={@search_form}
-        search_results={@search_results}
+        current_scope={@current_scope}
+        active_room={@active_room}
         room_members={@room_members}
         discoverable_rooms={@discoverable_rooms}
-        active_room={@active_room}
       />
 
       <.image_lightbox :if={@lightbox_attachment} lightbox={@lightbox_attachment} />
@@ -253,13 +227,11 @@ defmodule FreechatWeb.ChatLive do
     room_id = socket.assigns.active_room_id
 
     if is_binary(room_id) and String.valid?(body) do
-      handle_send_message_submit(socket, room_id, body)
+      dispatch_send_submit(socket, room_id, body)
     else
       {:noreply, socket}
     end
   end
-
-  def handle_event("send_message", _params, socket), do: {:noreply, socket}
 
   def handle_event("typing", %{"message" => %{"body" => body}} = params, socket)
       when is_binary(body) do
@@ -271,13 +243,9 @@ defmodule FreechatWeb.ChatLive do
     end
   end
 
-  def handle_event("typing", _params, socket), do: {:noreply, socket}
-
   def handle_event("cancel_upload", %{"ref" => ref}, socket) when is_binary(ref) do
-    {:noreply, safe_cancel_upload(socket, ref)}
+    {:noreply, Uploads.safe_cancel(socket, ref)}
   end
-
-  def handle_event("cancel_upload", _params, socket), do: {:noreply, socket}
 
   def handle_event("load_older_messages", _params, socket) do
     scope = socket.assigns.current_scope
@@ -286,7 +254,16 @@ defmodule FreechatWeb.ChatLive do
     before_inserted_at = socket.assigns.oldest_message_inserted_at
 
     if is_binary(room_id) and (is_binary(before_id) or match?(%DateTime{}, before_inserted_at)) do
-      do_load_older_messages(socket, scope, room_id, before_id, before_inserted_at)
+      {:noreply,
+       MessageActions.load_older_messages(
+         socket,
+         scope,
+         room_id,
+         before_id,
+         before_inserted_at,
+         @page_limit,
+         &recover_inaccessible_room(&1, scope, &2)
+       )}
     else
       {:noreply, assign(socket, :has_more_messages, false)}
     end
@@ -294,101 +271,48 @@ defmodule FreechatWeb.ChatLive do
 
   def handle_event("start_edit_message", %{"id" => message_id}, socket)
       when is_binary(message_id) do
-    scope = socket.assigns.current_scope
-    active_room_id = socket.assigns.active_room_id
-
-    with true <- is_binary(active_room_id) and String.valid?(message_id),
-         {:ok, %Message{room_id: ^active_room_id, user_id: uid} = msg}
-         when uid == scope.user.id <- Chat.get_message(scope, message_id) do
-      {:noreply,
-       socket
-       |> clear_confirming_delete(scope)
-       |> merge_message_profile_versions(msg)
-       |> assign(:editing_message, msg)
-       |> assign(:edit_form, to_form(%{"body" => msg.body}, as: "edit"))}
-    else
-      {:error, :unauthorized} ->
-        {:noreply, maybe_recover_inaccessible_room(socket, scope, active_room_id)}
-
-      _ ->
-        {:noreply, socket}
-    end
+    {:noreply, MessageActions.start_edit(socket, message_id, &recover_fn/2)}
   end
 
-  def handle_event("start_edit_message", _params, socket), do: {:noreply, socket}
-
   def handle_event("cancel_edit_message", _params, socket) do
-    {:noreply,
-     assign(socket, editing_message: nil, edit_form: to_form(%{"body" => ""}, as: "edit"))}
+    {:noreply, MessageActions.cancel_edit(socket)}
   end
 
   def handle_event("save_edit_message", %{"edit" => %{"body" => body}}, socket)
       when is_binary(body) do
     with true <- String.valid?(body),
          %{id: message_id} <- socket.assigns.editing_message do
-      do_save_edit_message(socket, message_id, body)
+      {:noreply, MessageActions.save_edit(socket, message_id, body, &recover_fn/2)}
     else
       _ -> {:noreply, socket}
     end
   end
 
-  def handle_event("save_edit_message", _params, socket), do: {:noreply, socket}
-
   def handle_event("request_delete_message", %{"id" => message_id}, socket)
       when is_binary(message_id) do
     if String.valid?(message_id) do
-      do_request_delete_message(socket, message_id)
+      {:noreply, MessageActions.request_delete(socket, message_id, &recover_fn/2)}
     else
       {:noreply, socket}
     end
   end
 
-  def handle_event("request_delete_message", _params, socket), do: {:noreply, socket}
-
   def handle_event("cancel_delete_message", _params, socket) do
-    scope = socket.assigns.current_scope
-    prev_id = socket.assigns.confirming_delete_message_id
-
-    {:noreply,
-     socket
-     |> assign(:confirming_delete_message_id, nil)
-     |> refresh_stream_messages_or_recover(scope, [prev_id])}
+    {:noreply, MessageActions.cancel_delete(socket, &recover_fn/2)}
   end
 
   def handle_event("confirm_delete_message", %{"id" => message_id}, socket)
       when is_binary(message_id) do
     if String.valid?(message_id) do
-      do_confirm_delete_message(socket, message_id)
+      dispatch_confirm_delete(socket, message_id)
     else
       {:noreply, socket}
     end
   end
 
-  def handle_event("confirm_delete_message", _params, socket), do: {:noreply, socket}
-
-  def handle_event("delete_message", _params, socket), do: {:noreply, socket}
-
   def handle_event("start_reply", %{"id" => message_id}, socket) when is_binary(message_id) do
-    scope = socket.assigns.current_scope
-    active_room_id = socket.assigns.active_room_id
-
-    with true <- is_binary(active_room_id) and String.valid?(message_id),
-         {:ok, %Message{room_id: ^active_room_id} = msg} <- Chat.get_message(scope, message_id) do
-      {:noreply,
-       socket
-       |> clear_confirming_delete(scope)
-       |> merge_message_profile_versions(msg)
-       |> assign(:replying_to, msg)}
-    else
-      {:error, :unauthorized} ->
-        {:noreply, maybe_recover_inaccessible_room(socket, scope, active_room_id)}
-
-      _ ->
-        {:noreply, socket}
-    end
+    {:noreply, MessageActions.start_reply(socket, message_id, &recover_fn/2)}
   end
-
-  def handle_event("start_reply", _params, socket), do: {:noreply, socket}
 
   def handle_event("cancel_reply", _params, socket) do
     {:noreply, assign(socket, :replying_to, nil)}
@@ -397,16 +321,14 @@ defmodule FreechatWeb.ChatLive do
   def handle_event("toggle_reaction_picker", %{"id" => message_id}, socket)
       when is_binary(message_id) do
     if String.valid?(message_id) do
-      do_toggle_reaction_picker(socket, message_id)
+      {:noreply, MessageActions.toggle_reaction_picker(socket, message_id, &recover_fn/2)}
     else
       {:noreply, socket}
     end
   end
 
-  def handle_event("toggle_reaction_picker", _params, socket), do: {:noreply, socket}
-
   def handle_event("close_reaction_picker", _params, socket) do
-    {:noreply, set_reaction_picker(socket, socket.assigns.current_scope, nil)}
+    {:noreply, MessageActions.close_reaction_picker(socket, &recover_fn/2)}
   end
 
   def handle_event("toggle_reaction", params, socket) when is_map(params) do
@@ -415,13 +337,11 @@ defmodule FreechatWeb.ChatLive do
 
     if is_binary(message_id) and is_binary(emoji) and String.valid?(message_id) and
          String.valid?(emoji) do
-      do_toggle_reaction(socket, message_id, emoji)
+      {:noreply, MessageActions.toggle_reaction(socket, message_id, emoji, &recover_fn/2)}
     else
       {:noreply, socket}
     end
   end
-
-  def handle_event("toggle_reaction", _params, socket), do: {:noreply, socket}
 
   def handle_event("tab_visibility", %{"visible" => visible}, socket) when is_boolean(visible) do
     was_visible = socket.assigns.tab_visible
@@ -431,35 +351,28 @@ defmodule FreechatWeb.ChatLive do
     cond do
       visible and connected?(socket) and should_mark_visible_room_read?(socket, was_visible) ->
         _ = Chat.mark_room_read(scope, socket.assigns.active_room_id)
-        {:noreply, assign_rooms_and_title(socket, Chat.list_sidebar_rooms(scope))}
+        {:noreply, refresh_sidebar_rooms(socket)}
 
       not visible and was_visible ->
-        {:noreply, dismiss_unread_divider(socket, scope)}
+        {:noreply, MessageActions.dismiss_unread_divider(socket, scope)}
 
       true ->
         {:noreply, socket}
     end
   end
 
-  def handle_event("tab_visibility", _params, socket), do: {:noreply, socket}
-
   def handle_event("open_modal", %{"modal" => modal}, socket) when is_binary(modal) do
-    scope = socket.assigns.current_scope
     modal_atom = parse_modal_name(modal)
 
-    case dismiss_stream_overlays_or_recover(socket, scope) do
-      {:recovered, recovered_socket} ->
-        {:noreply, recovered_socket}
-
-      {:ok, socket} ->
-        {:noreply, open_modal_after_dismiss(socket, scope, modal_atom)}
+    if modal_allowed_for_room?(modal_atom, socket.assigns.active_room) do
+      open_allowed_modal(socket, modal_atom)
+    else
+      {:noreply, socket}
     end
   end
 
-  def handle_event("open_modal", _params, socket), do: {:noreply, socket}
-
   def handle_event("close_modal", _params, socket) do
-    {:noreply, assign(socket, modal: nil, modal_error: nil)}
+    {:noreply, assign(socket, :modal, nil)}
   end
 
   def handle_event("open_lightbox", params, socket) when is_map(params) do
@@ -468,13 +381,11 @@ defmodule FreechatWeb.ChatLive do
 
     if is_binary(message_id) and is_binary(attachment_id) and String.valid?(message_id) and
          String.valid?(attachment_id) do
-      do_open_lightbox(socket, message_id, attachment_id)
+      {:noreply, MessageActions.open_lightbox(socket, message_id, attachment_id, &recover_fn/2)}
     else
       {:noreply, socket}
     end
   end
-
-  def handle_event("open_lightbox", _params, socket), do: {:noreply, socket}
 
   def handle_event("close_lightbox", _params, socket) do
     {:noreply, assign(socket, :lightbox_attachment, nil)}
@@ -492,8 +403,6 @@ defmodule FreechatWeb.ChatLive do
     {:noreply, assign(socket, :mobile_drawer, next)}
   end
 
-  def handle_event("toggle_drawer", _params, socket), do: {:noreply, socket}
-
   def handle_event("close_overlays", _params, socket) do
     scope = socket.assigns.current_scope
     prev_picker_id = socket.assigns.reaction_picker_message_id
@@ -506,32 +415,16 @@ defmodule FreechatWeb.ChatLive do
        confirming_delete_message_id: nil,
        lightbox_attachment: nil,
        modal: nil,
-       modal_error: nil,
        mobile_drawer: nil,
-       editing_message: nil,
-       edit_form: to_form(%{"body" => ""}, as: "edit"),
        replying_to: nil
      )
-     |> refresh_stream_messages_or_recover(scope, [prev_picker_id, prev_confirm_id])}
+     |> MessageActions.cancel_edit()
+     |> MessageActions.refresh_stream_messages_or_recover(
+       scope,
+       [prev_picker_id, prev_confirm_id],
+       &recover_fn/2
+     )}
   end
-
-  def handle_event("search_messages", %{"search" => %{"query" => query}}, socket)
-      when is_binary(query) do
-    if String.valid?(query) do
-      scope = socket.assigns.current_scope
-      results = Chat.search_messages(scope, query, limit: 20)
-
-      {:noreply,
-       socket
-       |> merge_messages_profile_versions(Enum.map(results, & &1.message))
-       |> assign(:search_form, to_form(%{"query" => query}, as: "search"))
-       |> assign(:search_results, results)}
-    else
-      {:noreply, socket}
-    end
-  end
-
-  def handle_event("search_messages", _params, socket), do: {:noreply, socket}
 
   def handle_event("jump_to_room", params, socket) when is_map(params) do
     room_id = params["room_id"] || params["room-id"]
@@ -542,7 +435,6 @@ defmodule FreechatWeb.ChatLive do
       {:noreply,
        socket
        |> assign(:modal, nil)
-       |> assign(:modal_error, nil)
        |> assign(:lightbox_attachment, nil)
        |> assign(:mobile_drawer, nil)
        |> push_patch(to: ~p"/rooms/#{room.id}")}
@@ -550,8 +442,6 @@ defmodule FreechatWeb.ChatLive do
       _ -> {:noreply, socket}
     end
   end
-
-  def handle_event("jump_to_room", _params, socket), do: {:noreply, socket}
 
   def handle_event("leave_room", _params, socket) do
     scope = socket.assigns.current_scope
@@ -568,69 +458,58 @@ defmodule FreechatWeb.ChatLive do
       {:error, :cannot_leave_general} ->
         {:noreply, put_flash(socket, :error, "Cannot leave #general.")}
 
+      {:error, reason} when reason in [:unauthorized, :not_found] ->
+        {:noreply, recover_inaccessible_room(socket, scope, room_id)}
+
       {:error, _reason} ->
         {:noreply, put_flash(socket, :error, "Could not leave channel.")}
     end
   end
 
-  def handle_event("create_channel", %{"channel" => params}, socket) when is_map(params) do
-    if valid_utf8_params?(params) do
-      do_create_channel(socket, params)
-    else
-      {:noreply, socket}
-    end
-  end
-
-  def handle_event("create_channel", _params, socket), do: {:noreply, socket}
-
-  def handle_event("join_channel", %{"room-id" => room_id}, socket) when is_binary(room_id) do
-    if String.valid?(room_id) do
-      do_join_channel(socket, room_id)
-    else
-      {:noreply, socket}
-    end
-  end
-
-  def handle_event("join_channel", _params, socket), do: {:noreply, socket}
-
-  def handle_event("start_dm", %{"dm" => %{"username" => username}}, socket)
-      when is_binary(username) do
-    open_dm_and_patch(socket, username)
-  end
-
-  def handle_event("start_dm", _params, socket), do: {:noreply, socket}
-
   def handle_event("start_dm_user", %{"username" => username}, socket) when is_binary(username) do
-    open_dm_and_patch(socket, username)
-  end
-
-  def handle_event("start_dm_user", _params, socket), do: {:noreply, socket}
-
-  def handle_event("invite_member", %{"invite" => %{"username" => username}}, socket)
-      when is_binary(username) do
     if String.valid?(username) do
-      do_invite_member(socket, username)
+      do_start_dm_user(socket, username)
     else
       {:noreply, socket}
     end
   end
-
-  def handle_event("invite_member", _params, socket), do: {:noreply, socket}
-
-  def handle_event("update_topic", %{"topic" => %{"topic" => topic}}, socket)
-      when is_binary(topic) do
-    if String.valid?(topic) do
-      do_update_topic(socket, topic)
-    else
-      {:noreply, socket}
-    end
-  end
-
-  def handle_event("update_topic", _params, socket), do: {:noreply, socket}
 
   def handle_event(_event, _params, socket), do: {:noreply, socket}
 
   @impl true
+  def handle_info({:chat_modal, :patch_room, room_id}, socket) do
+    {:noreply,
+     socket
+     |> assign(:modal, nil)
+     |> assign(:lightbox_attachment, nil)
+     |> assign(:mobile_drawer, nil)
+     |> push_patch(to: ~p"/rooms/#{room_id}")}
+  end
+
+  def handle_info({:chat_modal, :member_invited, target}, socket) do
+    {:noreply,
+     socket
+     |> ProfileSync.put_version(target)
+     |> assign(:modal, nil)
+     |> put_flash(:info, "Invited @#{target.username} to this channel.")}
+  end
+
+  def handle_info({:chat_modal, :topic_updated, room}, socket) do
+    {:noreply,
+     socket
+     |> assign(:modal, nil)
+     |> assign(:active_room, room)
+     |> refresh_sidebar_rooms()}
+  end
+
+  def handle_info({:chat_modal, :search_profiles, messages}, socket) do
+    {:noreply, ProfileSync.merge_messages(socket, messages)}
+  end
+
+  def handle_info({:chat_modal, :recover_inaccessible_room, room_id}, socket) do
+    {:noreply, recover_inaccessible_room(socket, socket.assigns.current_scope, room_id)}
+  end
+
   def handle_info(
         {:new_message, %Message{id: id, room_id: room_id, inserted_at: %DateTime{}} = message},
         socket
@@ -652,7 +531,7 @@ defmodule FreechatWeb.ChatLive do
     if room_id == socket.assigns.active_room_id do
       {:noreply,
        socket
-       |> merge_message_profile_versions(message)
+       |> ProfileSync.merge_message(message)
        |> stream_insert(:messages, message, update_only: true)}
     else
       {:noreply, socket}
@@ -668,8 +547,8 @@ defmodule FreechatWeb.ChatLive do
     if room_id == socket.assigns.active_room_id do
       {:noreply,
        socket
-       |> merge_message_profile_versions(message)
-       |> maybe_update_replying_to(message)
+       |> ProfileSync.merge_message(message)
+       |> MessageActions.maybe_update_replying_to(message)
        |> stream_insert(:messages, message, update_only: true)}
     else
       {:noreply, socket}
@@ -679,11 +558,7 @@ defmodule FreechatWeb.ChatLive do
   def handle_info({:message_deleted, %{id: id, room_id: room_id}}, socket)
       when is_binary(id) and is_binary(room_id) do
     if room_id == socket.assigns.active_room_id do
-      {:noreply,
-       socket
-       |> clear_deleted_message_refs(id)
-       |> stream_delete_by_dom_id(:messages, "messages-#{id}")
-       |> assign_rooms_and_title(Chat.list_sidebar_rooms(socket.assigns.current_scope))}
+      {:noreply, handle_active_room_delete(socket, id)}
     else
       {:noreply, socket}
     end
@@ -743,11 +618,19 @@ defmodule FreechatWeb.ChatLive do
         socket
       )
       when is_binary(id) and is_binary(username) do
-    if updated_user.id == socket.assigns.current_user.id do
-      {:noreply, handle_own_profile_update(socket, updated_user)}
-    else
-      {:noreply, handle_other_profile_update(socket, updated_user)}
-    end
+    next =
+      if updated_user.id == socket.assigns.current_user.id do
+        ProfileSync.handle_own_update(
+          socket,
+          updated_user,
+          connected?(socket),
+          &patch_user_in_assigns/2
+        )
+      else
+        ProfileSync.handle_other_update(socket, updated_user, &patch_user_in_assigns/2)
+      end
+
+    {:noreply, next}
   end
 
   def handle_info({:room_members_updated, room_id}, socket) when is_binary(room_id) do
@@ -759,13 +642,11 @@ defmodule FreechatWeb.ChatLive do
   end
 
   def handle_info({:room_activity, room_id, _inserted_at}, socket) when is_binary(room_id) do
-    rooms = Chat.list_sidebar_rooms(socket.assigns.current_scope)
-    {:noreply, assign_rooms_and_title(socket, rooms)}
+    {:noreply, refresh_sidebar_rooms(socket)}
   end
 
   def handle_info({:room_unread_updated, room_id}, socket) when is_binary(room_id) do
-    rooms = Chat.list_sidebar_rooms(socket.assigns.current_scope)
-    {:noreply, assign_rooms_and_title(socket, rooms)}
+    {:noreply, refresh_sidebar_rooms(socket)}
   end
 
   def handle_info({:room_added, %Room{id: id}}, socket) when is_binary(id) do
@@ -774,7 +655,7 @@ defmodule FreechatWeb.ChatLive do
 
     {:noreply,
      socket
-     |> merge_profile_versions(rooms, socket.assigns.room_members)
+     |> ProfileSync.merge_rooms_and_members(rooms, socket.assigns.room_members)
      |> assign_rooms_and_title(rooms)
      |> assign(:discoverable_rooms, Chat.list_discoverable_public_rooms(scope))}
   end
@@ -782,6 +663,10 @@ defmodule FreechatWeb.ChatLive do
   def handle_info({:room_removed, room_id}, socket) when is_binary(room_id) do
     scope = socket.assigns.current_scope
     rooms = Chat.list_sidebar_rooms(scope)
+
+    socket =
+      socket
+      |> assign(:discoverable_rooms, Chat.list_discoverable_public_rooms(scope))
 
     if socket.assigns.active_room_id == room_id do
       {:noreply,
@@ -795,8 +680,7 @@ defmodule FreechatWeb.ChatLive do
   end
 
   def handle_info({:room_updated, %Room{id: id}}, socket) when is_binary(id) do
-    rooms = Chat.list_sidebar_rooms(socket.assigns.current_scope)
-    {:noreply, assign_rooms_and_title(socket, rooms)}
+    {:noreply, refresh_sidebar_rooms(socket)}
   end
 
   def handle_info({:public_room_created, %Room{id: id}}, socket) when is_binary(id) do
@@ -816,6 +700,41 @@ defmodule FreechatWeb.ChatLive do
   end
 
   def handle_info(_msg, socket), do: {:noreply, socket}
+
+  defp dispatch_send_submit(socket, room_id, body) do
+    scope = socket.assigns.current_scope
+
+    case Uploads.handle_send_submit(socket, room_id, body) do
+      {:sent, next_socket, message} ->
+        {:noreply,
+         next_socket
+         |> ProfileSync.merge_message(message)
+         |> MessageActions.clear_confirming_delete(scope)
+         |> MessageActions.dismiss_unread_divider(scope)
+         |> stream_insert(:messages, message)
+         |> assign(:last_sent_message_id, message.id)
+         |> refresh_sidebar_rooms()}
+
+      {:recover_room, next_socket, target_room_id} ->
+        {:noreply, recover_inaccessible_room(next_socket, scope, target_room_id)}
+
+      {:noreply, next_socket} ->
+        {:noreply, next_socket}
+    end
+  end
+
+  defp dispatch_confirm_delete(socket, message_id) do
+    case MessageActions.confirm_delete(socket, message_id, &recover_fn/2) do
+      {:deleted, next_socket, deleted_id} ->
+        {:noreply,
+         next_socket
+         |> assign(:last_deleted_message_id, deleted_id)
+         |> refresh_sidebar_rooms()}
+
+      {:noreply, next_socket} ->
+        {:noreply, next_socket}
+    end
+  end
 
   defp handle_valid_typing(socket, body, upload_target?) do
     room_id = socket.assigns.active_room_id
@@ -837,654 +756,70 @@ defmodule FreechatWeb.ChatLive do
 
     {:noreply,
      socket
-     |> prune_socket_consumed_upload_refs()
+     |> Uploads.prune_consumed_refs()
      |> assign(:message_form, to_form(%{"body" => body}, as: "message"))}
   end
 
-  defp do_load_older_messages(socket, scope, room_id, before_id, before_inserted_at) do
-    opts = [limit: @page_limit, before_id: before_id, before_inserted_at: before_inserted_at]
-
-    case Chat.list_messages_page(scope, room_id, opts) do
-      {:ok, %{messages: older, has_more?: has_more?}} ->
-        first_older = List.first(older)
-        next_oldest = (first_older && first_older.id) || before_id
-        next_oldest_at = (first_older && first_older.inserted_at) || before_inserted_at
-
-        socket =
-          older
-          |> Enum.reverse()
-          |> Enum.reduce(socket, fn msg, acc -> stream_insert(acc, :messages, msg, at: 0) end)
-          |> merge_messages_profile_versions(older)
-          |> assign(:has_more_messages, has_more?)
-          |> assign(:oldest_message_id, next_oldest)
-          |> assign(:oldest_message_inserted_at, next_oldest_at)
-
-        {:noreply, socket}
-
-      {:error, _reason} ->
-        {:noreply, recover_inaccessible_room(socket, scope, room_id)}
-    end
-  end
-
-  defp do_save_edit_message(socket, message_id, body) do
+  defp open_allowed_modal(socket, modal_atom) do
     scope = socket.assigns.current_scope
 
-    case Chat.edit_message(scope, message_id, body) do
-      {:ok, updated} ->
-        {:noreply,
-         socket
-         |> merge_message_profile_versions(updated)
-         |> maybe_update_replying_to(updated)
-         |> stream_insert(:messages, updated, update_only: true)
-         |> assign(:editing_message, nil)
-         |> assign(:edit_form, to_form(%{"body" => ""}, as: "edit"))}
+    case MessageActions.dismiss_stream_overlays_or_recover(socket, scope, &recover_fn/2) do
+      {:recovered, recovered_socket} ->
+        {:noreply, recovered_socket}
 
-      {:error, :unauthorized} ->
-        {:noreply, recover_inaccessible_room(socket, scope, socket.assigns.active_room_id)}
-
-      {:error, _reason} ->
-        {:noreply, put_flash(socket, :error, "Could not update message.")}
+      {:ok, socket} ->
+        {:noreply, open_modal_after_dismiss(socket, scope, modal_atom)}
     end
   end
 
-  defp do_toggle_reaction_picker(socket, message_id) do
-    scope = socket.assigns.current_scope
-    active_room_id = socket.assigns.active_room_id
-
-    if socket.assigns.reaction_picker_message_id == message_id do
-      {:noreply, set_reaction_picker(socket, scope, nil)}
-    else
-      case Chat.get_message(scope, message_id) do
-        {:ok, %Message{room_id: ^active_room_id} = msg} when is_binary(active_room_id) ->
-          {:noreply,
-           socket
-           |> merge_message_profile_versions(msg)
-           |> set_reaction_picker(scope, message_id)}
-
-        {:error, :unauthorized} when is_binary(active_room_id) ->
-          {:noreply, maybe_recover_inaccessible_room(socket, scope, active_room_id)}
-
-        _ ->
-          {:noreply, socket}
-      end
-    end
-  end
-
-  defp do_create_channel(socket, params) do
-    scope = socket.assigns.current_scope
-
-    case Chat.create_channel(scope, params) do
-      {:ok, room} ->
-        {:noreply,
-         socket
-         |> assign(:modal, nil)
-         |> assign(:modal_error, nil)
-         |> assign(
-           :channel_form,
-           to_form(%{"name" => "", "topic" => "", "kind" => "public"}, as: "channel")
-         )
-         |> push_patch(to: ~p"/rooms/#{room.id}")}
-
-      {:error, changeset} ->
-        {:noreply, assign(socket, :modal_error, format_changeset_errors(changeset))}
-    end
-  end
-
-  defp do_join_channel(socket, room_id) do
-    scope = socket.assigns.current_scope
-
-    case Chat.join_public_room(scope, room_id) do
-      {:ok, room} ->
-        {:noreply,
-         socket
-         |> assign(:modal, nil)
-         |> assign(:modal_error, nil)
-         |> push_patch(to: ~p"/rooms/#{room.id}")}
-
-      {:error, reason} ->
-        {:noreply, assign(socket, :modal_error, "Unable to join channel: #{inspect(reason)}")}
-    end
-  end
-
-  defp do_invite_member(socket, username) do
-    scope = socket.assigns.current_scope
-    room_id = socket.assigns.active_room_id
-
-    case Chat.invite_to_room(scope, room_id, username) do
-      {:ok, _room, target} ->
-        {:noreply,
-         socket
-         |> put_profile_version(target)
-         |> assign(:modal, nil)
-         |> assign(:modal_error, nil)
-         |> assign(:invite_form, to_form(%{"username" => ""}, as: "invite"))
-         |> put_flash(:info, "Invited @#{target.username} to this channel.")}
-
-      {:error, :user_not_found} ->
-        {:noreply, assign(socket, :modal_error, "User not found.")}
-
-      {:error, reason} ->
-        {:noreply, assign(socket, :modal_error, "Invite failed: #{inspect(reason)}")}
-    end
-  end
-
-  defp do_update_topic(socket, topic) do
-    scope = socket.assigns.current_scope
-    room_id = socket.assigns.active_room_id
-
-    case Chat.update_room_topic(scope, room_id, topic) do
-      {:ok, room} ->
-        {:noreply,
-         socket
-         |> assign(:modal, nil)
-         |> assign(:modal_error, nil)
-         |> assign(:active_room, room)}
-
-      {:error, %Changeset{} = changeset} ->
-        {:noreply, assign(socket, :modal_error, format_changeset_errors(changeset))}
-
-      {:error, reason} ->
-        {:noreply, assign(socket, :modal_error, "Update failed: #{inspect(reason)}")}
-    end
-  end
-
-  defp handle_send_message_submit(socket, room_id, body) do
-    socket = prune_socket_consumed_upload_refs(socket)
-    upload = socket.assigns.uploads.images
-
-    active_entries =
-      active_upload_entries(upload, upload.entries, socket.assigns.consumed_upload_refs)
-
-    cond do
-      upload.errors != [] ->
-        {:noreply,
-         socket
-         |> assign(:message_form, to_form(%{"body" => body}, as: "message"))
-         |> put_flash(:error, first_upload_error_message(upload))}
-
-      Enum.any?(active_entries, &(not &1.done?)) ->
-        {:noreply,
-         socket
-         |> assign(:message_form, to_form(%{"body" => body}, as: "message"))
-         |> put_flash(:error, "Images are still uploading. Please wait a moment.")}
-
-      active_entries != [] ->
-        send_image_message(socket, room_id, body, active_entries)
-
-      String.trim(body) != "" ->
-        send_text_message(socket, room_id, body)
-
-      true ->
-        {:noreply, socket}
-    end
-  end
-
-  defp send_text_message(socket, room_id, body) do
-    scope = socket.assigns.current_scope
-    reply_to_id = socket.assigns.replying_to && socket.assigns.replying_to.id
-    opts = maybe_put_opt([], :reply_to_id, reply_to_id)
-
-    Chat.send_message(scope, room_id, body, :web, opts)
-    |> handle_send_result(socket, room_id, body, [])
-  end
-
-  defp send_image_message(socket, room_id, body, active_entries) do
-    scope = socket.assigns.current_scope
-    reply_to_id = socket.assigns.replying_to && socket.assigns.replying_to.id
-    loader = fn -> read_postponed_attachments(socket, active_entries) end
-
-    opts =
-      [attachments: loader, attachment_count: length(active_entries)]
-      |> maybe_put_opt(:reply_to_id, reply_to_id)
-
-    Chat.send_message(scope, room_id, body, :web, opts)
-    |> handle_send_result(socket, room_id, body, active_entries)
-  end
-
-  defp handle_send_result({:ok, message}, socket, _room_id, _body, image_entries) do
-    scope = socket.assigns.current_scope
-    socket = consume_image_entries(socket, image_entries)
-
-    {:noreply,
-     socket
-     |> clear_flash(:error)
-     |> merge_message_profile_versions(message)
-     |> clear_confirming_delete(scope)
-     |> assign(:replying_to, nil)
-     |> dismiss_unread_divider(scope)
-     |> stream_insert(:messages, message)
-     |> assign_rooms_and_title(Chat.list_sidebar_rooms(scope))
-     |> assign(:message_form, to_form(%{"body" => ""}, as: "message"))
-     |> update(:composer_reset_seq, &(&1 + 1))}
-  end
-
-  defp handle_send_result({:error, reason}, socket, room_id, body, image_entries) do
-    handle_send_error(reason, socket, room_id, body, image_entries)
-  end
-
-  defp handle_send_error(:invalid_reply_target, socket, _room_id, body, _image_entries) do
-    {:noreply,
-     socket
-     |> assign(:replying_to, nil)
-     |> assign(:message_form, to_form(%{"body" => body}, as: "message"))
-     |> put_flash(:error, "The message you were replying to was deleted.")}
-  end
-
-  defp handle_send_error(:rate_limited, socket, _room_id, body, image_entries) do
-    msg =
-      if image_entries != [] do
-        "You are uploading images too fast. Slow down a moment."
-      else
-        "You are sending messages too fast. Slow down a moment."
-      end
-
-    {:noreply,
-     socket
-     |> assign(:message_form, to_form(%{"body" => body}, as: "message"))
-     |> put_flash(:error, msg)}
-  end
-
-  defp handle_send_error(reason, socket, room_id, _body, _image_entries)
-       when reason in [:not_found, :unauthorized] do
-    {:noreply, recover_inaccessible_room(socket, socket.assigns.current_scope, room_id)}
-  end
-
-  defp handle_send_error(%Changeset{} = changeset, socket, _room_id, body, _image_entries) do
-    {:noreply,
-     socket
-     |> assign(:message_form, to_form(%{"body" => body}, as: "message"))
-     |> put_flash(:error, format_changeset_errors(changeset))}
-  end
-
-  defp handle_send_error(reason, socket, _room_id, body, image_entries) do
-    socket = consume_image_entries(socket, image_entries)
-
-    {:noreply,
-     socket
-     |> assign(:message_form, to_form(%{"body" => body}, as: "message"))
-     |> put_flash(:error, send_error_message(reason))}
-  end
-
-  defp read_postponed_attachments(socket, entries) do
-    upload = socket.assigns.uploads.images
-    results = Enum.map(entries, &read_postponed_entry(socket, upload, &1))
-
-    case {results, Enum.find(results, &match?({:error, _}, &1))} do
-      {[], _} -> {:error, :invalid_image}
-      {_, {:error, reason}} -> {:error, reason}
-      {_, nil} -> {:ok, Enum.map(results, fn {:ok, att} -> att end)}
-    end
-  end
-
-  defp read_postponed_entry(socket, upload, entry) do
-    if live_upload_entry?(upload, entry) do
-      consume_uploaded_entry(socket, entry, fn %{path: path} ->
-        read_uploaded_file(path, entry.client_name)
-      end)
-    else
-      {:error, :invalid_image}
-    end
-  end
-
-  defp read_uploaded_file(path, client_name) do
-    case File.read(path) do
-      {:ok, bytes} ->
-        {:postpone, {:ok, %{filename: safe_client_name(client_name), data: bytes}}}
-
-      {:error, _reason} ->
-        {:postpone, {:error, :invalid_image}}
-    end
-  end
-
-  defp consume_image_entries(socket, []), do: socket
-
-  defp consume_image_entries(socket, entries) do
-    upload = socket.assigns.uploads.images
-
-    consumed_refs =
-      Enum.reduce(entries, socket.assigns.consumed_upload_refs, fn entry, acc ->
-        consume_single_entry(socket, upload, entry, acc)
-      end)
-
-    assign(
-      socket,
-      :consumed_upload_refs,
-      prune_consumed_upload_refs(consumed_refs, upload.entries)
-    )
-  end
-
-  defp consume_single_entry(socket, upload, entry, consumed_refs) do
-    if not consumed_upload_entry?(entry, consumed_refs) and live_upload_entry?(upload, entry) do
-      _ = consume_uploaded_entry(socket, entry, fn _meta -> {:ok, :consumed} end)
-    end
-
-    MapSet.put(consumed_refs, upload_entry_key(entry))
-  end
-
-  defp first_upload_error_message(%{errors: [{_ref, reason} | _], max_file_size: max_size}) do
-    upload_error_message(reason, max_size)
-  end
-
-  defp first_upload_error_message(_upload), do: "Invalid image upload."
-
-  defp send_error_message(:unsupported_format),
-    do: "Unsupported image format. Only PNG, JPEG, GIF, and WebP images are allowed."
-
-  defp send_error_message(:dimensions_too_large),
-    do: "Image dimensions are too large (max 4096×4096 pixels)."
-
-  defp send_error_message(:too_many_frames),
-    do: "Animated image has too many frames (max 300)."
-
-  defp send_error_message(:invalid_image),
-    do: "The uploaded file is not a valid or readable image."
-
-  defp send_error_message(:too_large),
-    do: "Image exceeds the maximum upload size."
-
-  defp send_error_message(:empty),
-    do: "Image file is empty and cannot be uploaded."
-
-  defp send_error_message(:too_many_attachments),
-    do: "You can attach up to 4 images per message."
-
-  defp send_error_message(:invalid_attachment),
-    do: "Invalid image attachment."
-
-  defp send_error_message(_reason),
-    do: "Could not send message."
-
-  defp safe_client_name(name) when is_binary(name) do
-    if String.valid?(name) and String.trim(name) != "", do: name, else: "image"
-  end
-
-  defp safe_client_name(_name), do: "image"
-
-  defp maybe_put_opt(opts, _key, nil), do: opts
-  defp maybe_put_opt(opts, _key, []), do: opts
-  defp maybe_put_opt(opts, key, value), do: Keyword.put(opts, key, value)
-
-  defp max_image_upload_bytes do
-    case Application.get_env(:freechat, :max_image_upload_bytes) do
-      value when is_integer(value) and value > 0 -> value
-      _ -> 5_000_000
-    end
-  end
-
-  defp validate_upload_entry(%{client_size: size}) when is_integer(size) and size > 0, do: :ok
-  defp validate_upload_entry(_entry), do: {:error, :empty}
-
-  defp upload_entry_key(entry), do: {entry.ref, entry.uuid}
-
-  defp consumed_upload_entry?(entry, consumed_refs) do
-    MapSet.member?(consumed_refs, upload_entry_key(entry))
-  end
-
-  defp prune_consumed_upload_refs(consumed_refs, entries) do
-    if MapSet.size(consumed_refs) == 0 do
-      consumed_refs
-    else
-      current_keys = MapSet.new(entries, &upload_entry_key/1)
-      MapSet.intersection(consumed_refs, current_keys)
-    end
-  end
-
-  defp prune_socket_consumed_upload_refs(socket) do
-    case get_in(socket.assigns, [:uploads, :images]) do
-      %{entries: entries} ->
-        pruned = prune_consumed_upload_refs(socket.assigns.consumed_upload_refs, entries)
-        assign(socket, :consumed_upload_refs, pruned)
-
-      _ ->
+  defp open_modal_after_dismiss(socket, scope, modal_atom) do
+    case fetch_modal_room_members(socket, scope, modal_atom) do
+      {:ok, members} ->
         socket
-    end
-  end
-
-  defp active_upload_entries(upload, entries, consumed_refs) do
-    Enum.reject(entries, fn entry ->
-      entry.cancelled? or consumed_upload_entry?(entry, consumed_refs) or
-        dead_upload_channel?(upload, entry)
-    end)
-  end
-
-  defp live_upload_entry?(upload, entry) do
-    entry.done? and not entry.cancelled? and
-      case Map.get(upload.entry_refs_to_pids, entry.ref) do
-        pid when is_pid(pid) -> node(pid) == node() and Process.alive?(pid)
-        _ -> false
-      end
-  end
-
-  defp dead_upload_channel?(upload, entry) do
-    case Map.get(upload.entry_refs_to_pids, entry.ref) do
-      pid when is_pid(pid) -> node(pid) == node() and not Process.alive?(pid)
-      _ -> false
-    end
-  end
-
-  defp cancellable_entry?(upload, entry, consumed_refs) do
-    not entry.cancelled? and
-      not consumed_upload_entry?(entry, consumed_refs) and
-      not dead_upload_channel?(upload, entry)
-  end
-
-  defp safe_cancel_upload(socket, ref) do
-    socket = prune_socket_consumed_upload_refs(socket)
-
-    if String.valid?(ref) and cancellable_upload_entry?(socket, ref) do
-      cancel_upload(socket, :images, ref)
-    else
-      socket
-    end
-  end
-
-  defp cancellable_upload_entry?(socket, ref) do
-    consumed_refs = socket.assigns.consumed_upload_refs
-
-    case get_in(socket.assigns, [:uploads, :images]) do
-      %{entries: entries} = upload ->
-        Enum.any?(entries, fn entry ->
-          entry.ref === ref and cancellable_entry?(upload, entry, consumed_refs)
-        end)
-
-      _ ->
-        false
-    end
-  end
-
-  defp cancel_pending_uploads(socket) do
-    socket = prune_socket_consumed_upload_refs(socket)
-    consumed_refs = socket.assigns.consumed_upload_refs
-
-    case get_in(socket.assigns, [:uploads, :images]) do
-      %{entries: entries} = upload ->
-        {dead_entries, live_entries} =
-          Enum.split_with(entries, &dead_upload_channel?(upload, &1))
-
-        socket =
-          if dead_entries == [] do
-            socket
-          else
-            updated_refs =
-              Enum.reduce(dead_entries, consumed_refs, fn entry, acc ->
-                MapSet.put(acc, upload_entry_key(entry))
-              end)
-
-            assign(socket, :consumed_upload_refs, updated_refs)
-          end
-
-        live_entries
-        |> Enum.filter(&cancellable_entry?(upload, &1, consumed_refs))
-        |> Enum.reduce(socket, fn entry, acc -> cancel_upload(acc, :images, entry.ref) end)
-
-      _ ->
-        socket
-    end
-  end
-
-  defp do_request_delete_message(socket, message_id) do
-    scope = socket.assigns.current_scope
-    active_room_id = socket.assigns.active_room_id
-
-    with true <- is_binary(active_room_id),
-         {:ok, %Message{room_id: ^active_room_id} = msg} <- Chat.get_message(scope, message_id),
-         true <- can_delete_message?(msg, scope.user, socket.assigns.active_entry) do
-      {:noreply,
-       socket
-       |> merge_message_profile_versions(msg)
-       |> set_confirming_delete(scope, msg.id)}
-    else
-      {:error, :unauthorized} ->
-        {:noreply, maybe_recover_inaccessible_room(socket, scope, active_room_id)}
-
-      _ ->
-        {:noreply, socket}
-    end
-  end
-
-  defp do_confirm_delete_message(socket, message_id) do
-    scope = socket.assigns.current_scope
-    active_room_id = socket.assigns.active_room_id
-
-    if is_binary(active_room_id) and socket.assigns.confirming_delete_message_id == message_id do
-      execute_confirmed_delete(socket, scope, active_room_id, message_id)
-    else
-      {:noreply, socket}
-    end
-  end
-
-  defp execute_confirmed_delete(socket, scope, active_room_id, message_id) do
-    case Chat.get_message(scope, message_id) do
-      {:ok, %Message{room_id: ^active_room_id} = msg} ->
-        do_delete_message(
-          merge_message_profile_versions(socket, msg),
-          scope,
-          active_room_id,
-          message_id
-        )
-
-      {:error, :not_found} ->
-        {:noreply,
-         socket
-         |> clear_deleted_message_refs(message_id)
-         |> stream_delete_by_dom_id(:messages, "messages-#{message_id}")}
-
-      {:error, :unauthorized} ->
-        {:noreply, recover_inaccessible_room(socket, scope, active_room_id)}
-
-      _ ->
-        {:noreply, clear_confirming_delete(socket, scope)}
-    end
-  end
-
-  defp do_delete_message(socket, scope, active_room_id, message_id) do
-    case Chat.delete_message(scope, message_id) do
-      {:ok, %{id: id}} ->
-        {:noreply,
-         socket
-         |> clear_deleted_message_refs(id)
-         |> stream_delete_by_dom_id(:messages, "messages-#{id}")
-         |> assign_rooms_and_title(Chat.list_sidebar_rooms(scope))}
-
-      {:error, :not_found} ->
-        {:noreply,
-         socket
-         |> clear_deleted_message_refs(message_id)
-         |> stream_delete_by_dom_id(:messages, "messages-#{message_id}")}
-
-      {:error, :unauthorized} ->
-        {:noreply, recover_inaccessible_room(socket, scope, active_room_id)}
+        |> assign(:modal, modal_atom)
+        |> assign(:lightbox_attachment, nil)
+        |> assign(:mobile_drawer, nil)
+        |> assign(:room_members, members)
+        |> assign_mention_candidates()
+        |> ProfileSync.merge_rooms_and_members(socket.assigns.rooms, members)
+        |> assign(:discoverable_rooms, Chat.list_discoverable_public_rooms(scope))
 
       {:error, _reason} ->
-        {:noreply,
-         socket
-         |> clear_confirming_delete(scope)
-         |> put_flash(:error, "Could not delete message.")}
+        recover_inaccessible_room(socket, scope, socket.assigns.active_room_id)
     end
   end
 
-  defp do_open_lightbox(socket, message_id, attachment_id) do
-    scope = socket.assigns.current_scope
-    active_room_id = socket.assigns.active_room_id
-
-    with true <- is_binary(active_room_id),
-         {:ok, %Message{room_id: ^active_room_id} = msg} <- Chat.get_message(scope, message_id),
-         %MessageAttachment{} = att <- Enum.find(msg.attachments, &(&1.id == attachment_id)) do
-      prev_picker_id = socket.assigns.reaction_picker_message_id
-      prev_confirm_id = socket.assigns.confirming_delete_message_id
-
-      {:noreply,
-       socket
-       |> merge_message_profile_versions(msg)
-       |> assign(
-         modal: nil,
-         modal_error: nil,
-         mobile_drawer: nil,
-         reaction_picker_message_id: nil,
-         confirming_delete_message_id: nil,
-         lightbox_attachment: %{message_id: msg.id, room_id: msg.room_id, attachment: att}
-       )
-       |> refresh_stream_messages(scope, [prev_picker_id, prev_confirm_id])}
-    else
-      {:error, :unauthorized} ->
-        {:noreply, maybe_recover_inaccessible_room(socket, scope, active_room_id)}
-
-      _ ->
-        {:noreply, socket}
+  defp fetch_modal_room_members(socket, scope, :members) do
+    case socket.assigns.active_room_id do
+      room_id when is_binary(room_id) -> Chat.list_room_members(scope, room_id)
+      _ -> {:ok, socket.assigns.room_members}
     end
   end
 
-  defp do_toggle_reaction(socket, message_id, emoji) do
-    scope = socket.assigns.current_scope
-    active_room_id = socket.assigns.active_room_id
+  defp fetch_modal_room_members(socket, _scope, _modal_atom),
+    do: {:ok, socket.assigns.room_members}
 
-    with true <- is_binary(active_room_id),
-         {:ok, %Message{room_id: ^active_room_id} = msg} <- Chat.get_message(scope, message_id) do
-      apply_reaction_toggle(merge_message_profile_versions(socket, msg), scope, message_id, emoji)
-    else
-      {:error, :unauthorized} ->
-        {:noreply, maybe_recover_inaccessible_room(socket, scope, active_room_id)}
+  defp modal_allowed_for_room?(modal, _active_room)
+       when modal in [:new_channel, :browse_channels, :new_dm, :search],
+       do: true
 
-      _ ->
-        {:noreply, socket}
-    end
-  end
+  defp modal_allowed_for_room?(:members, active_room), do: not is_nil(active_room)
 
-  defp apply_reaction_toggle(socket, scope, message_id, emoji) do
-    case Chat.toggle_reaction(scope, message_id, emoji) do
-      {:ok, updated_msg, _action} ->
-        prev_picker_id = socket.assigns.reaction_picker_message_id
+  defp modal_allowed_for_room?(modal, %Room{kind: kind})
+       when modal in [:edit_topic, :invite] and kind in [:public, :private],
+       do: true
 
-        {:noreply,
-         socket
-         |> merge_message_profile_versions(updated_msg)
-         |> assign(:reaction_picker_message_id, nil)
-         |> maybe_refresh_other_picker(scope, prev_picker_id, updated_msg.id)
-         |> stream_insert(:messages, updated_msg, update_only: true)}
-
-      {:error, :rate_limited} ->
-        {:noreply, put_flash(socket, :error, "You are reacting too fast. Slow down a moment.")}
-
-      {:error, :too_many_reactions} ->
-        {:noreply,
-         put_flash(socket, :error, "Maximum number of unique reactions reached on this message.")}
-
-      {:error, :unauthorized} ->
-        {:noreply, recover_inaccessible_room(socket, scope, socket.assigns.active_room_id)}
-
-      {:error, _reason} ->
-        {:noreply, socket}
-    end
-  end
+  defp modal_allowed_for_room?(_modal, _active_room), do: false
 
   defp handle_active_room_message(socket, message) do
     scope = socket.assigns.current_scope
     typing_users = Map.delete(socket.assigns.typing_users, message.user_id)
+    echo? = message.id == socket.assigns.last_sent_message_id
 
     socket =
       cond do
         socket.assigns.tab_visible and message.user_id == scope.user.id ->
-          dismiss_unread_divider(socket, scope)
+          MessageActions.dismiss_unread_divider(socket, scope)
 
         socket.assigns.tab_visible ->
           _ = Chat.mark_room_read(scope, message.room_id)
@@ -1494,11 +829,32 @@ defmodule FreechatWeb.ChatLive do
           maybe_set_unread_divider(socket, message, scope.user.id)
       end
 
-    socket
-    |> merge_message_profile_versions(message)
-    |> stream_insert(:messages, message)
-    |> assign(:typing_users, typing_users)
-    |> assign_rooms_and_title(Chat.list_sidebar_rooms(scope))
+    socket =
+      socket
+      |> ProfileSync.merge_message(message)
+      |> stream_insert(:messages, message)
+      |> assign(:typing_users, typing_users)
+
+    if echo? do
+      assign(socket, :last_sent_message_id, nil)
+    else
+      refresh_sidebar_rooms(socket)
+    end
+  end
+
+  defp handle_active_room_delete(socket, id) do
+    echo? = id == socket.assigns.last_deleted_message_id
+
+    socket =
+      socket
+      |> MessageActions.clear_deleted_message_refs(id)
+      |> stream_delete_by_dom_id(:messages, "messages-#{id}")
+
+    if echo? do
+      assign(socket, :last_deleted_message_id, nil)
+    else
+      refresh_sidebar_rooms(socket)
+    end
   end
 
   defp handle_active_room_members_updated(socket, room_id) do
@@ -1511,7 +867,7 @@ defmodule FreechatWeb.ChatLive do
       socket
       |> assign(:room_members, room_members)
       |> assign_mention_candidates()
-      |> merge_profile_versions(rooms, room_members)
+      |> ProfileSync.merge_rooms_and_members(rooms, room_members)
       |> assign_rooms_and_title(rooms)
 
     next_role = socket.assigns.active_entry && socket.assigns.active_entry.role
@@ -1534,7 +890,7 @@ defmodule FreechatWeb.ChatLive do
         |> assign(:has_more_messages, has_more?)
         |> assign(:oldest_message_id, first_msg && first_msg.id)
         |> assign(:oldest_message_inserted_at, first_msg && first_msg.inserted_at)
-        |> merge_messages_profile_versions(messages)
+        |> ProfileSync.merge_messages(messages)
         |> stream(:messages, messages, reset: true)
 
       {:error, _reason} ->
@@ -1553,277 +909,12 @@ defmodule FreechatWeb.ChatLive do
 
   defp maybe_set_unread_divider(socket, _message, _current_user_id), do: socket
 
-  defp dismiss_unread_divider(%{assigns: %{unread_divider_message_id: nil}} = socket, _scope) do
-    socket
-  end
-
-  defp dismiss_unread_divider(socket, scope) do
-    old_id = socket.assigns.unread_divider_message_id
-
-    socket
-    |> assign(:unread_divider_message_id, nil)
-    |> refresh_stream_message(scope, old_id)
-  end
-
-  defp set_reaction_picker(socket, scope, nil) do
-    prev_id = socket.assigns.reaction_picker_message_id
-
-    if is_nil(prev_id) do
-      socket
-    else
-      socket
-      |> assign(:reaction_picker_message_id, nil)
-      |> refresh_stream_messages_or_recover(scope, [prev_id])
-    end
-  end
-
-  defp set_reaction_picker(socket, scope, next_id) do
-    prev_picker_id = socket.assigns.reaction_picker_message_id
-    prev_confirm_id = socket.assigns.confirming_delete_message_id
-
-    if prev_picker_id == next_id and is_nil(prev_confirm_id) do
-      socket
-    else
-      socket
-      |> assign(:reaction_picker_message_id, next_id)
-      |> assign(:confirming_delete_message_id, nil)
-      |> refresh_stream_messages(scope, [prev_picker_id, prev_confirm_id, next_id])
-    end
-  end
-
-  defp clear_confirming_delete(%{assigns: %{confirming_delete_message_id: nil}} = socket, _scope),
-    do: socket
-
-  defp clear_confirming_delete(socket, scope) do
-    prev_id = socket.assigns.confirming_delete_message_id
-
-    socket
-    |> assign(:confirming_delete_message_id, nil)
-    |> refresh_stream_message(scope, prev_id)
-  end
-
-  defp set_confirming_delete(socket, scope, message_id) do
-    prev_confirm_id = socket.assigns.confirming_delete_message_id
-    prev_picker_id = socket.assigns.reaction_picker_message_id
-
-    if prev_confirm_id == message_id and is_nil(prev_picker_id) do
-      socket
-    else
-      socket
-      |> assign(:confirming_delete_message_id, message_id)
-      |> assign(:reaction_picker_message_id, nil)
-      |> refresh_stream_messages(scope, [prev_confirm_id, prev_picker_id, message_id])
-    end
-  end
-
-  defp maybe_refresh_other_picker(socket, _scope, nil, _updated_id), do: socket
-  defp maybe_refresh_other_picker(socket, _scope, id, id), do: socket
-
-  defp maybe_refresh_other_picker(socket, scope, prev_id, _updated_id) do
-    refresh_stream_message(socket, scope, prev_id)
-  end
-
-  defp refresh_stream_messages(socket, scope, message_ids) do
-    message_ids
-    |> Enum.reject(&is_nil/1)
-    |> Enum.uniq()
-    |> Enum.reduce(socket, fn id, acc -> refresh_stream_message(acc, scope, id) end)
-  end
-
-  defp open_modal_after_dismiss(socket, scope, modal_atom) do
-    case fetch_modal_room_members(socket, scope, modal_atom) do
-      {:ok, members} ->
-        topic_val = (socket.assigns.active_room && socket.assigns.active_room.topic) || ""
-
-        socket
-        |> assign(:modal, modal_atom)
-        |> assign(:modal_error, nil)
-        |> assign(:lightbox_attachment, nil)
-        |> assign(:mobile_drawer, nil)
-        |> assign(:room_members, members)
-        |> assign_mention_candidates()
-        |> merge_profile_versions(socket.assigns.rooms, members)
-        |> assign(:discoverable_rooms, Chat.list_discoverable_public_rooms(scope))
-        |> assign(:topic_form, to_form(%{"topic" => topic_val}, as: "topic"))
-
-      {:error, _reason} ->
-        recover_inaccessible_room(socket, scope, socket.assigns.active_room_id)
-    end
-  end
-
-  defp fetch_modal_room_members(socket, scope, :members) do
-    case socket.assigns.active_room_id do
-      room_id when is_binary(room_id) -> Chat.list_room_members(scope, room_id)
-      _ -> {:ok, socket.assigns.room_members}
-    end
-  end
-
-  defp fetch_modal_room_members(socket, _scope, _modal_atom) do
-    {:ok, socket.assigns.room_members}
-  end
-
-  defp dismiss_stream_overlays_or_recover(socket, scope) do
-    prev_picker_id = socket.assigns.reaction_picker_message_id
-    prev_confirm_id = socket.assigns.confirming_delete_message_id
-
-    socket
-    |> assign(reaction_picker_message_id: nil, confirming_delete_message_id: nil)
-    |> reduce_refresh_or_recover(scope, [prev_picker_id, prev_confirm_id])
-  end
-
-  defp refresh_stream_messages_or_recover(socket, scope, message_ids) do
-    case reduce_refresh_or_recover(socket, scope, message_ids) do
-      {:ok, next_socket} -> next_socket
-      {:recovered, next_socket} -> next_socket
-    end
-  end
-
-  defp reduce_refresh_or_recover(socket, scope, message_ids) do
-    message_ids
-    |> Enum.reject(&is_nil/1)
-    |> Enum.uniq()
-    |> Enum.reduce_while({:ok, socket}, fn id, {:ok, acc} ->
-      case refresh_or_recover_step(acc, scope, id) do
-        {:ok, next_socket} -> {:cont, {:ok, next_socket}}
-        {:recovered, next_socket} -> {:halt, {:recovered, next_socket}}
-      end
-    end)
-  end
-
-  defp refresh_or_recover_step(socket, scope, message_id) do
-    active_room_id = socket.assigns.active_room_id
-
-    case Chat.get_message(scope, message_id) do
-      {:ok, %{room_id: ^active_room_id} = message} when is_binary(active_room_id) ->
-        {:ok,
-         socket
-         |> merge_message_profile_versions(message)
-         |> stream_insert(:messages, message, update_only: true)}
-
-      {:error, :not_found} ->
-        {:ok,
-         socket
-         |> clear_deleted_message_refs(message_id)
-         |> stream_delete_by_dom_id(:messages, "messages-#{message_id}")}
-
-      {:error, :unauthorized} when is_binary(active_room_id) ->
-        {:recovered, recover_inaccessible_room(socket, scope, active_room_id)}
-
-      _ ->
-        {:ok, socket}
-    end
-  end
-
-  defp refresh_stream_message(socket, _scope, nil), do: socket
-
-  defp refresh_stream_message(socket, scope, message_id) do
-    case Chat.get_message(scope, message_id) do
-      {:ok, %{room_id: room_id} = message} when room_id == socket.assigns.active_room_id ->
-        socket
-        |> merge_message_profile_versions(message)
-        |> stream_insert(:messages, message, update_only: true)
-
-      {:error, :not_found} ->
-        socket
-        |> clear_deleted_message_refs(message_id)
-        |> stream_delete_by_dom_id(:messages, "messages-#{message_id}")
-
-      _ ->
-        socket
-    end
-  end
-
-  defp maybe_update_replying_to(
-         %{assigns: %{replying_to: %{id: id}}} = socket,
-         %{id: id} = message
-       ) do
-    assign(socket, :replying_to, message)
-  end
-
-  defp maybe_update_replying_to(socket, _message), do: socket
-
-  defp clear_deleted_message_refs(socket, deleted_id) do
-    socket
-    |> maybe_clear_assign(:replying_to, deleted_id)
-    |> maybe_clear_editing(deleted_id)
-    |> maybe_clear_id_assign(:reaction_picker_message_id, deleted_id)
-    |> maybe_clear_id_assign(:confirming_delete_message_id, deleted_id)
-    |> maybe_clear_id_assign(:unread_divider_message_id, deleted_id)
-    |> maybe_clear_lightbox(deleted_id)
-  end
-
-  defp maybe_clear_lightbox(
-         %{assigns: %{lightbox_attachment: %{message_id: deleted_id}}} = socket,
-         deleted_id
-       ) do
-    assign(socket, :lightbox_attachment, nil)
-  end
-
-  defp maybe_clear_lightbox(socket, _deleted_id), do: socket
-
-  defp maybe_clear_assign(socket, key, deleted_id) do
-    case Map.get(socket.assigns, key) do
-      %{id: ^deleted_id} -> assign(socket, key, nil)
-      _ -> socket
-    end
-  end
-
-  defp maybe_clear_editing(%{assigns: %{editing_message: %{id: deleted_id}}} = socket, deleted_id) do
-    assign(socket, editing_message: nil, edit_form: to_form(%{"body" => ""}, as: "edit"))
-  end
-
-  defp maybe_clear_editing(socket, _deleted_id), do: socket
-
-  defp maybe_clear_id_assign(socket, key, deleted_id) do
-    if Map.get(socket.assigns, key) == deleted_id do
-      assign(socket, key, nil)
-    else
-      socket
-    end
-  end
-
-  defp handle_own_profile_update(socket, updated_user) do
-    current_user = socket.assigns.current_user
-
-    cond do
-      stale_user_update?(updated_user, current_user) or
-          stale_against_version?(updated_user, socket.assigns.user_profile_versions) ->
-        socket
-
-      updated_user == current_user ->
-        put_profile_version(socket, updated_user)
-
-      true ->
-        if connected?(socket) do
-          _ = Presence.update_session(self(), updated_user, :web)
-        end
-
-        scope = %{socket.assigns.current_scope | user: updated_user}
-
-        socket
-        |> assign(:current_user, updated_user)
-        |> assign(:current_scope, scope)
-        |> put_profile_version(updated_user)
-        |> patch_user_in_assigns(updated_user)
-    end
-  end
-
-  defp handle_other_profile_update(socket, updated_user) do
-    if stale_against_version?(updated_user, socket.assigns.user_profile_versions) do
-      socket
-    else
-      socket
-      |> put_profile_version(updated_user)
-      |> patch_user_in_assigns(updated_user)
-    end
-  end
-
   defp patch_user_in_assigns(socket, updated_user) do
-    rooms = patch_rooms_peer_user(socket.assigns.rooms, updated_user)
-    room_members = patch_room_members(socket.assigns.room_members, updated_user)
-    online_users = patch_online_users(socket.assigns.online_users, updated_user)
-    replying_to = patch_message_user(socket.assigns.replying_to, updated_user)
-    editing_message = patch_message_user(socket.assigns.editing_message, updated_user)
+    rooms = ProfileSync.patch_rooms_peer_user(socket.assigns.rooms, updated_user)
+    room_members = ProfileSync.patch_room_members(socket.assigns.room_members, updated_user)
+    online_users = ProfileSync.patch_online_users(socket.assigns.online_users, updated_user)
+    replying_to = ProfileSync.patch_message_user(socket.assigns.replying_to, updated_user)
+    editing_message = ProfileSync.patch_message_user(socket.assigns.editing_message, updated_user)
 
     socket
     |> assign(:room_members, room_members)
@@ -1834,136 +925,39 @@ defmodule FreechatWeb.ChatLive do
     |> assign_rooms_and_title(rooms)
   end
 
-  defp patch_rooms_peer_user(rooms, updated_user) do
-    Enum.map(rooms, fn
-      %{peer_user: %User{id: id} = peer} = entry when id == updated_user.id ->
-        if stale_user_update?(updated_user, peer),
-          do: entry,
-          else: %{entry | peer_user: updated_user}
-
-      entry ->
-        entry
-    end)
+  defp active_room_repatch?(socket, room_id) do
+    is_binary(room_id) and room_id == socket.assigns.active_room_id and
+      not is_nil(socket.assigns.active_room)
   end
 
-  defp patch_room_members(members, updated_user) do
-    Enum.map(members, fn
-      %{user: %User{id: id} = member} = entry when id == updated_user.id ->
-        if stale_user_update?(updated_user, member),
-          do: entry,
-          else: %{entry | user: updated_user}
+  defp handle_active_room_repatch(socket, scope) do
+    socket = assign(socket, :mobile_drawer, nil)
 
-      entry ->
-        entry
-    end)
-  end
-
-  defp patch_online_users(online_users, updated_user) do
-    Enum.map(online_users, fn
-      %{user_id: id} = entry when id == updated_user.id ->
-        %{entry | display_name: updated_user.display_name, status: updated_user.status}
-
-      entry ->
-        entry
-    end)
-  end
-
-  defp patch_message_user(%{user: %User{id: id} = author} = message, updated_user)
-       when id == updated_user.id do
-    if stale_user_update?(updated_user, author),
-      do: message,
-      else: %{message | user: updated_user}
-  end
-
-  defp patch_message_user(message, _updated_user), do: message
-
-  defp initial_profile_versions(current_user, rooms) do
-    %{}
-    |> track_user_version(current_user)
-    |> track_rooms_versions(rooms)
-  end
-
-  defp merge_profile_versions(socket, rooms, room_members) do
-    versions =
-      socket.assigns.user_profile_versions
-      |> track_rooms_versions(rooms)
-      |> track_members_versions(room_members)
-
-    assign(socket, :user_profile_versions, versions)
-  end
-
-  defp merge_messages_profile_versions(socket, messages) do
-    versions = track_messages_versions(socket.assigns.user_profile_versions, messages)
-    assign(socket, :user_profile_versions, versions)
-  end
-
-  defp merge_message_profile_versions(socket, message) do
-    versions = track_message_versions(socket.assigns.user_profile_versions, message)
-    assign(socket, :user_profile_versions, versions)
-  end
-
-  defp put_profile_version(socket, user) do
-    versions = track_user_version(socket.assigns.user_profile_versions, user)
-    assign(socket, :user_profile_versions, versions)
-  end
-
-  defp track_rooms_versions(versions, rooms) do
-    Enum.reduce(rooms, versions, fn entry, acc ->
-      track_user_version(acc, Map.get(entry, :peer_user))
-    end)
-  end
-
-  defp track_members_versions(versions, members) do
-    Enum.reduce(members, versions, fn entry, acc ->
-      track_user_version(acc, Map.get(entry, :user))
-    end)
-  end
-
-  defp track_messages_versions(versions, messages) do
-    Enum.reduce(messages, versions, fn message, acc ->
-      track_message_versions(acc, message)
-    end)
-  end
-
-  defp track_message_versions(versions, %Message{} = message) do
-    reply_user =
-      case message.reply_to do
-        %Message{user: %User{} = user} -> user
-        _ -> nil
-      end
-
-    versions
-    |> track_user_version(message.user)
-    |> track_user_version(reply_user)
-  end
-
-  defp track_message_versions(versions, _message), do: versions
-
-  defp track_user_version(versions, %User{id: id, updated_at: updated_at})
-       when is_binary(id) and not is_nil(updated_at) do
-    Map.update(versions, id, updated_at, fn existing ->
-      if DateTime.compare(updated_at, existing) == :gt, do: updated_at, else: existing
-    end)
-  end
-
-  defp track_user_version(versions, _user), do: versions
-
-  defp stale_against_version?(%User{id: id, updated_at: incoming}, versions)
-       when is_binary(id) and not is_nil(incoming) do
-    case Map.get(versions, id) do
-      nil -> false
-      tracked -> DateTime.compare(incoming, tracked) == :lt
+    if connected?(socket) and socket.assigns.tab_visible and
+         entry_has_unread?(socket.assigns.active_entry) do
+      _ = Chat.mark_room_read(scope, socket.assigns.active_room_id)
+      refresh_sidebar_rooms(socket)
+    else
+      socket
     end
   end
 
-  defp stale_against_version?(_user, _versions), do: false
+  defp handle_room_transition(socket, scope, room_id, rooms) do
+    case resolve_target_room(scope, room_id, rooms) do
+      {:ok, target_room_id} ->
+        {:noreply, activate_room(socket, scope, target_room_id, rooms)}
 
-  defp stale_user_update?(%User{updated_at: incoming}, %User{updated_at: current})
-       when not is_nil(incoming) and not is_nil(current) do
-    DateTime.compare(incoming, current) == :lt
+      {:error, :redirect_home} ->
+        {:noreply,
+         socket
+         |> assign_rooms_and_title(rooms)
+         |> put_flash(:error, "Room not found or access denied.")
+         |> push_patch(to: ~p"/")}
+
+      :empty ->
+        {:noreply, socket |> clear_active_room() |> assign_rooms_and_title(rooms)}
+    end
   end
-
-  defp stale_user_update?(_incoming, _current), do: false
 
   defp resolve_target_room(_scope, nil, []), do: :empty
   defp resolve_target_room(_scope, nil, [first | _]), do: {:ok, first.id}
@@ -1977,17 +971,17 @@ defmodule FreechatWeb.ChatLive do
     end
   end
 
-  defp activate_room(socket, scope, room_id) do
+  defp activate_room(socket, scope, room_id, rooms) do
     case Chat.list_messages_page(scope, room_id, limit: @page_limit) do
       {:ok, %{messages: messages, has_more?: has_more?, last_read_at: last_read_at}} ->
-        apply_active_room(socket, scope, room_id, messages, has_more?, last_read_at)
+        apply_active_room(socket, scope, room_id, rooms, messages, has_more?, last_read_at)
 
       {:error, _reason} ->
         recover_inaccessible_room(socket, scope, room_id)
     end
   end
 
-  defp apply_active_room(socket, scope, room_id, messages, has_more?, last_read_at) do
+  defp apply_active_room(socket, scope, room_id, rooms, messages, has_more?, last_read_at) do
     old_id = socket.assigns.active_room_id
 
     if connected?(socket) do
@@ -1995,23 +989,28 @@ defmodule FreechatWeb.ChatLive do
     end
 
     unread_divider_id = first_unread_message_id(messages, last_read_at, scope.user.id)
-    _ = maybe_mark_room_read(socket, scope, room_id)
+    marked_read? = maybe_mark_room_read(socket, scope, room_id)
+    prev_entry = Enum.find(rooms, &(&1.id == room_id))
 
-    rooms = Chat.list_sidebar_rooms(scope)
+    rooms =
+      if marked_read? and (is_nil(prev_entry) or entry_has_unread?(prev_entry)) do
+        Chat.list_sidebar_rooms(scope)
+      else
+        rooms
+      end
+
     room_members = load_room_members(scope, room_id)
-
     first_msg = List.first(messages)
 
     socket
-    |> cancel_pending_uploads()
+    |> Uploads.cancel_pending()
     |> assign(:active_room_id, room_id)
     |> assign(:room_members, room_members)
     |> assign_mention_candidates()
     |> assign(:has_more_messages, has_more?)
     |> assign(:oldest_message_id, first_msg && first_msg.id)
     |> assign(:oldest_message_inserted_at, first_msg && first_msg.inserted_at)
-    |> assign(:editing_message, nil)
-    |> assign(:edit_form, to_form(%{"body" => ""}, as: "edit"))
+    |> MessageActions.cancel_edit()
     |> assign(:replying_to, nil)
     |> assign(:reaction_picker_message_id, nil)
     |> assign(:confirming_delete_message_id, nil)
@@ -2019,8 +1018,8 @@ defmodule FreechatWeb.ChatLive do
     |> assign(:unread_divider_message_id, unread_divider_id)
     |> assign(:mobile_drawer, nil)
     |> assign(:typing_users, %{})
-    |> merge_profile_versions(rooms, room_members)
-    |> merge_messages_profile_versions(messages)
+    |> ProfileSync.merge_rooms_and_members(rooms, room_members)
+    |> ProfileSync.merge_messages(messages)
     |> assign_rooms_and_title(rooms)
     |> stream(:messages, messages, reset: true)
   end
@@ -2031,7 +1030,7 @@ defmodule FreechatWeb.ChatLive do
     end
 
     socket
-    |> cancel_pending_uploads()
+    |> Uploads.cancel_pending()
     |> assign(:active_room_id, nil)
     |> assign(:active_room, nil)
     |> assign(:active_entry, nil)
@@ -2040,18 +1039,20 @@ defmodule FreechatWeb.ChatLive do
     |> assign(:has_more_messages, false)
     |> assign(:oldest_message_id, nil)
     |> assign(:oldest_message_inserted_at, nil)
-    |> assign(:editing_message, nil)
-    |> assign(:edit_form, to_form(%{"body" => ""}, as: "edit"))
+    |> MessageActions.cancel_edit()
     |> assign(:replying_to, nil)
     |> assign(:reaction_picker_message_id, nil)
     |> assign(:confirming_delete_message_id, nil)
     |> assign(:lightbox_attachment, nil)
     |> assign(:unread_divider_message_id, nil)
     |> assign(:modal, nil)
-    |> assign(:modal_error, nil)
     |> assign(:mobile_drawer, nil)
     |> assign(:typing_users, %{})
     |> stream(:messages, [], reset: true)
+  end
+
+  defp recover_fn(socket, room_id) do
+    recover_inaccessible_room(socket, socket.assigns.current_scope, room_id)
   end
 
   defp recover_inaccessible_room(socket, scope, room_id) do
@@ -2070,15 +1071,28 @@ defmodule FreechatWeb.ChatLive do
     end
   end
 
-  defp maybe_recover_inaccessible_room(socket, scope, active_room_id)
-       when is_binary(active_room_id) do
-    case Chat.get_member_room(scope, active_room_id) do
-      {:ok, _room} -> socket
-      {:error, _reason} -> recover_inaccessible_room(socket, scope, active_room_id)
-    end
+  defp refresh_sidebar_rooms(socket) do
+    drain_pending_sidebar_signals(@max_sidebar_drain)
+    rooms = Chat.list_sidebar_rooms(socket.assigns.current_scope)
+    assign_rooms_and_title(socket, rooms)
   end
 
-  defp maybe_recover_inaccessible_room(socket, _scope, _active_room_id), do: socket
+  defp drain_pending_sidebar_signals(0), do: :ok
+
+  defp drain_pending_sidebar_signals(remaining) do
+    receive do
+      {:room_activity, room_id, _inserted_at} when is_binary(room_id) ->
+        drain_pending_sidebar_signals(remaining - 1)
+
+      {:room_unread_updated, room_id} when is_binary(room_id) ->
+        drain_pending_sidebar_signals(remaining - 1)
+
+      {:room_updated, %Room{id: id}} when is_binary(id) ->
+        drain_pending_sidebar_signals(remaining - 1)
+    after
+      0 -> :ok
+    end
+  end
 
   defp assign_rooms_and_title(socket, rooms) do
     active_room_id = socket.assigns.active_room_id
@@ -2087,7 +1101,7 @@ defmodule FreechatWeb.ChatLive do
     page_title = compute_page_title(active_entry, rooms)
 
     socket
-    |> merge_profile_versions(rooms, [])
+    |> ProfileSync.merge_rooms_and_members(rooms, [])
     |> assign(:rooms, rooms)
     |> assign(:active_entry, active_entry)
     |> assign(:active_room, active_room)
@@ -2105,6 +1119,13 @@ defmodule FreechatWeb.ChatLive do
     else
       base
     end
+  end
+
+  defp entry_has_unread?(nil), do: false
+
+  defp entry_has_unread?(entry) do
+    Map.get(entry, :unread?, false) or Map.get(entry, :unread_count, 0) > 0 or
+      Map.get(entry, :mention_count, 0) > 0
   end
 
   defp first_unread_message_id(messages, last_read_at, current_user_id) do
@@ -2127,18 +1148,18 @@ defmodule FreechatWeb.ChatLive do
 
   defp maybe_mark_room_read(socket, scope, room_id) do
     if connected?(socket) and socket.assigns.tab_visible do
-      Chat.mark_room_read(scope, room_id)
+      _ = Chat.mark_room_read(scope, room_id)
+      true
     else
-      :ok
+      false
     end
   end
 
   defp should_mark_visible_room_read?(socket, was_visible) do
     active_room_id = socket.assigns.active_room_id
-    active_entry = socket.assigns.active_entry
-    has_unread? = active_entry != nil and Map.get(active_entry, :unread_count, 0) > 0
 
-    is_binary(active_room_id) and (not was_visible or has_unread?)
+    is_binary(active_room_id) and
+      (not was_visible or entry_has_unread?(socket.assigns.active_entry))
   end
 
   defp initial_tab_visible(socket) do
@@ -2155,11 +1176,23 @@ defmodule FreechatWeb.ChatLive do
     end
   end
 
-  defp open_dm_and_patch(socket, username) do
-    if String.valid?(username) do
-      do_open_dm_and_patch(socket, username)
-    else
-      {:noreply, socket}
+  defp do_start_dm_user(socket, username) do
+    scope = socket.assigns.current_scope
+
+    case Chat.get_or_create_dm(scope, username) do
+      {:ok, room} ->
+        {:noreply,
+         socket
+         |> assign(:modal, nil)
+         |> assign(:lightbox_attachment, nil)
+         |> assign(:mobile_drawer, nil)
+         |> push_patch(to: ~p"/rooms/#{room.id}")}
+
+      {:error, :cannot_dm_self} ->
+        {:noreply, put_flash(socket, :error, "You cannot open a DM with yourself.")}
+
+      {:error, :user_not_found} ->
+        {:noreply, put_flash(socket, :error, "User not found.")}
     end
   end
 
@@ -2171,9 +1204,13 @@ defmodule FreechatWeb.ChatLive do
         socket.assigns.current_user.id
       )
 
-    socket
-    |> assign(:mention_candidates, candidates)
-    |> assign(:mention_candidates_json, Jason.encode!(candidates))
+    if candidates == socket.assigns.mention_candidates do
+      socket
+    else
+      socket
+      |> assign(:mention_candidates, candidates)
+      |> assign(:mention_candidates_json, Jason.encode!(candidates))
+    end
   end
 
   defp build_mention_candidates(room_members, online_users, current_user_id) do
@@ -2194,40 +1231,6 @@ defmodule FreechatWeb.ChatLive do
     end)
   end
 
-  defp do_open_dm_and_patch(socket, username) do
-    scope = socket.assigns.current_scope
-
-    case Chat.get_or_create_dm(scope, username) do
-      {:ok, room} ->
-        {:noreply,
-         socket
-         |> assign(:modal, nil)
-         |> assign(:modal_error, nil)
-         |> assign(:lightbox_attachment, nil)
-         |> assign(:mobile_drawer, nil)
-         |> assign(:dm_form, to_form(%{"username" => ""}, as: "dm"))
-         |> push_patch(to: ~p"/rooms/#{room.id}")}
-
-      {:error, :cannot_dm_self} ->
-        {:noreply, assign(socket, :modal_error, "You cannot open a DM with yourself.")}
-
-      {:error, :user_not_found} ->
-        {:noreply, assign(socket, :modal_error, "User not found.")}
-    end
-  end
-
-  defp valid_utf8_params?(value) when is_binary(value), do: String.valid?(value)
-
-  defp valid_utf8_params?(value) when is_map(value) do
-    Enum.all?(value, fn {k, v} -> valid_utf8_params?(k) and valid_utf8_params?(v) end)
-  end
-
-  defp valid_utf8_params?(value) when is_list(value) do
-    Enum.all?(value, &valid_utf8_params?/1)
-  end
-
-  defp valid_utf8_params?(_value), do: true
-
   defp parse_modal_name("new_channel"), do: :new_channel
   defp parse_modal_name("browse_channels"), do: :browse_channels
   defp parse_modal_name("new_dm"), do: :new_dm
@@ -2236,10 +1239,4 @@ defmodule FreechatWeb.ChatLive do
   defp parse_modal_name("search"), do: :search
   defp parse_modal_name("members"), do: :members
   defp parse_modal_name(_), do: nil
-
-  defp format_changeset_errors(changeset) do
-    changeset
-    |> Changeset.traverse_errors(&translate_error/1)
-    |> Enum.map_join("; ", fn {field, errs} -> "#{field}: #{Enum.join(errs, ", ")}" end)
-  end
 end

@@ -9,7 +9,9 @@ defmodule FreechatWeb.UserSettingsLive do
   alias Freechat.Accounts
   alias Freechat.Accounts.{User, UserSSHKey}
   alias Freechat.Chat
+  alias FreechatWeb.Params
   alias FreechatWeb.Presence
+  alias FreechatWeb.ProfileSync
   alias FreechatWeb.SSHCommand
   alias Phoenix.PubSub
 
@@ -460,7 +462,7 @@ defmodule FreechatWeb.UserSettingsLive do
   end
 
   def handle_event("validate_ssh_key", %{"ssh_key" => params}, socket) when is_map(params) do
-    if valid_utf8_params?(params) do
+    if Params.valid_utf8?(params) do
       changeset =
         %UserSSHKey{}
         |> Accounts.change_user_ssh_key(params)
@@ -473,7 +475,7 @@ defmodule FreechatWeb.UserSettingsLive do
   end
 
   def handle_event("add_ssh_key", %{"ssh_key" => params}, socket) when is_map(params) do
-    if valid_utf8_params?(params) do
+    if Params.valid_utf8?(params) do
       create_ssh_key(socket, params)
     else
       {:noreply, socket}
@@ -526,7 +528,7 @@ defmodule FreechatWeb.UserSettingsLive do
         socket
       )
       when is_binary(curr) and is_map(user_params) do
-    if String.valid?(curr) and valid_utf8_params?(user_params) do
+    if String.valid?(curr) and Params.valid_utf8?(user_params) do
       changeset =
         socket.assigns.current_user
         |> Accounts.change_user_password(user_params)
@@ -547,7 +549,7 @@ defmodule FreechatWeb.UserSettingsLive do
         socket
       )
       when is_binary(curr) and is_map(user_params) do
-    if String.valid?(curr) and valid_utf8_params?(user_params) do
+    if String.valid?(curr) and Params.valid_utf8?(user_params) do
       do_update_password(socket, curr, user_params)
     else
       {:noreply, socket}
@@ -561,7 +563,7 @@ defmodule FreechatWeb.UserSettingsLive do
         {:user_profile_updated, %User{id: user_id} = updated_user},
         %{assigns: %{current_user: %{id: user_id} = current_user}} = socket
       ) do
-    if stale_user_update?(updated_user, current_user) do
+    if ProfileSync.stale_user_update?(updated_user, current_user) do
       {:noreply, socket}
     else
       {:noreply, apply_user_profile_update(socket, updated_user, current_user)}
@@ -620,13 +622,6 @@ defmodule FreechatWeb.UserSettingsLive do
     |> assign(:current_scope, %{scope | user: updated_user})
     |> assign(:profile_form, profile_form)
   end
-
-  defp stale_user_update?(%User{updated_at: incoming}, %User{updated_at: current})
-       when not is_nil(incoming) and not is_nil(current) do
-    DateTime.compare(incoming, current) == :lt
-  end
-
-  defp stale_user_update?(_incoming, _current), do: false
 
   defp create_ssh_key(socket, params) do
     scope = socket.assigns.current_scope
@@ -721,7 +716,7 @@ defmodule FreechatWeb.UserSettingsLive do
   end
 
   defp valid_profile_params?(params) when is_map(params) do
-    valid_utf8_params?(params) and
+    Params.valid_utf8?(params) and
       Enum.all?(@profile_param_keys, fn key ->
         case Map.fetch(params, key) do
           {:ok, value} -> (is_binary(value) and String.valid?(value)) or is_nil(value)
@@ -729,18 +724,6 @@ defmodule FreechatWeb.UserSettingsLive do
         end
       end)
   end
-
-  defp valid_utf8_params?(value) when is_binary(value), do: String.valid?(value)
-
-  defp valid_utf8_params?(value) when is_map(value) do
-    Enum.all?(value, fn {k, v} -> valid_utf8_params?(k) and valid_utf8_params?(v) end)
-  end
-
-  defp valid_utf8_params?(value) when is_list(value) do
-    Enum.all?(value, &valid_utf8_params?/1)
-  end
-
-  defp valid_utf8_params?(_value), do: true
 
   defp form_params(%{params: params}) when is_map(params), do: params
   defp form_params(_form), do: %{}
