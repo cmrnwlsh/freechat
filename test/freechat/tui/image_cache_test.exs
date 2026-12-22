@@ -494,4 +494,156 @@ defmodule Freechat.TUI.ImageCacheTest do
       refute Process.alive?(slow_worker)
     end
   end
+
+  describe "handle_down/3 task monitoring" do
+    test "releases crashed outer task slot, ignores unknown refs, and demonitors on normal lifecycle transitions" do
+      test_pid = self()
+
+      blocking_fetch = fn _scope, id ->
+        send(test_pid, {:mon_worker_started, id, self()})
+
+        receive do
+          :never -> {:ok, <<>>}
+        end
+      end
+
+      # 1. Outer task killed -> caller gets {:DOWN, ref, :process, pid, :killed} and slot is freed
+      cache =
+        ImageCache.new(max_entries: 1)
+        |> ImageCache.request("crash-1", :scope, fetch_fn: blocking_fetch)
+
+      assert_receive {:mon_worker_started, "crash-1", _worker_1}, 2_000
+      outer_1 = Map.fetch!(cache.in_flight_pids, "crash-1")
+      assert map_size(cache.in_flight_monitors) == 1
+
+      # Slot is full so a second request is suppressed while crash-1 is in flight
+      assert ImageCache.request(cache, "after-crash", :scope, fetch_fn: blocking_fetch) == cache
+
+      Process.exit(outer_1, :kill)
+      assert_receive {:DOWN, down_ref, :process, ^outer_1, :killed}, 2_000
+
+      assert {:ok, "crash-1", updated} = ImageCache.handle_down(cache, down_ref, :killed)
+      assert MapSet.size(updated.in_flight) == 0
+      assert updated.in_flight_pids == %{}
+      assert updated.in_flight_monitors == %{}
+      assert ImageCache.lookup(updated, "crash-1") == {:error, {:exit, :killed}}
+
+      # Freed slot can immediately accept the next request
+      updated = ImageCache.request(updated, "after-crash", :scope, fetch_fn: blocking_fetch)
+      assert_receive {:mon_worker_started, "after-crash", _worker_2}, 2_000
+      assert ImageCache.lookup(updated, "after-crash") == :loading
+      assert map_size(updated.in_flight_monitors) == 1
+
+      # Unknown ref and non-reference are ignored safely
+      assert ImageCache.handle_down(updated, make_ref(), :killed) == :ignored
+      assert ImageCache.handle_down(updated, :not_a_ref, :killed) == :ignored
+
+      # 2. cancel_in_flight/1 demonitors and flushes :DOWN
+      cancelled = ImageCache.cancel_in_flight(updated)
+      assert cancelled.in_flight_monitors == %{}
+      refute_receive {:DOWN, _, :process, _, _}, 50
+
+      # 3. delete_many/2 demonitors and flushes :DOWN
+      cache_del =
+        ImageCache.new()
+        |> ImageCache.request("del-mon", :scope, fetch_fn: blocking_fetch)
+
+      assert_receive {:mon_worker_started, "del-mon", _}, 2_000
+      assert map_size(cache_del.in_flight_monitors) == 1
+      after_del = ImageCache.delete_many(cache_del, ["del-mon"])
+      assert after_del.in_flight_monitors == %{}
+      refute_receive {:DOWN, _, :process, _, _}, 50
+
+      # 4. reset/1 demonitors and flushes :DOWN
+      cache_rst =
+        ImageCache.new()
+        |> ImageCache.request("rst-mon", :scope, fetch_fn: blocking_fetch)
+
+      assert_receive {:mon_worker_started, "rst-mon", _}, 2_000
+      assert map_size(cache_rst.in_flight_monitors) == 1
+      after_rst = ImageCache.reset(cache_rst)
+      assert after_rst.in_flight_monitors == %{}
+      refute_receive {:DOWN, _, :process, _, _}, 50
+
+      # 5. put_result/4 demonitors and flushes :DOWN
+      img = decode_logo!()
+
+      cache_ok =
+        ImageCache.new()
+        |> ImageCache.request("ok-mon", :scope, fetch_fn: blocking_fetch)
+
+      assert_receive {:mon_worker_started, "ok-mon", _}, 2_000
+      ok_outer = Map.fetch!(cache_ok.in_flight_pids, "ok-mon")
+      assert map_size(cache_ok.in_flight_monitors) == 1
+
+      after_ok = ImageCache.put_result(cache_ok, "ok-mon", 0, {:ok, img})
+      assert after_ok.in_flight_monitors == %{}
+      Process.exit(ok_outer, :kill)
+      refute_receive {:DOWN, _, :process, ^ok_outer, _}, 50
+
+      # 6. Separate caller does not add a monitor to self()
+      caller_pid =
+        spawn(fn ->
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      other_caller_cache =
+        ImageCache.new()
+        |> ImageCache.request("other-caller", :scope,
+          caller: caller_pid,
+          fetch_fn: blocking_fetch
+        )
+
+      assert_receive {:mon_worker_started, "other-caller", _}, 2_000
+      assert other_caller_cache.in_flight_monitors == %{}
+      _ = ImageCache.cancel_in_flight(other_caller_cache)
+      send(caller_pid, :stop)
+    end
+
+    test "reset/1 shuts down multiple exit-trapping tasks within a single shared deadline" do
+      test_pid = self()
+
+      spawn_stubborn = fn fun ->
+        pid =
+          spawn(fn ->
+            Process.flag(:trap_exit, true)
+            fun.()
+          end)
+
+        {:ok, pid}
+      end
+
+      stubborn_fetch = fn _scope, id ->
+        send(test_pid, {:stubborn_started, id, self()})
+
+        receive do
+          :never -> {:ok, <<>>}
+        end
+      end
+
+      cache =
+        Enum.reduce(1..4, ImageCache.new(max_entries: 4), fn i, acc ->
+          ImageCache.request(acc, "stubborn-#{i}", :scope,
+            fetch_fn: stubborn_fetch,
+            task_starter: spawn_stubborn
+          )
+        end)
+
+      pids =
+        for i <- 1..4 do
+          id = "stubborn-#{i}"
+          assert_receive {:stubborn_started, ^id, pid}, 2_000
+          pid
+        end
+
+      started_ms = System.monotonic_time(:millisecond)
+      _ = ImageCache.reset(cache)
+      elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+
+      assert elapsed_ms < 1_500
+      assert Enum.all?(pids, &(not Process.alive?(&1)))
+    end
+  end
 end

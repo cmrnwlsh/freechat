@@ -255,11 +255,11 @@ defmodule Freechat.SSH.Channel do
         {:ssh_cm, _conn, {:data, _channel_id, _type, data}},
         %__MODULE__{session: %Session{} = session, server_pid: server_pid} = state
       )
-      when is_pid(server_pid) and is_binary(data) do
+      when is_pid(server_pid) and is_binary(data) and byte_size(data) > 0 do
     state = cancel_esc_timer(state)
     events = Session.feed_input(session, data)
     Enum.each(events, &dispatch_input_event(&1, session, server_pid))
-    {:ok, maybe_arm_esc_timer(state, events, data)}
+    {:ok, maybe_arm_esc_timer(state, data)}
   end
 
   def handle_ssh_msg(
@@ -606,7 +606,11 @@ defmodule Freechat.SSH.Channel do
 
   defp strip_osc_controls(str) do
     for <<cp::utf8 <- str>>,
-        cp > 0x1F and (cp < 0x7F or cp > 0x9F),
+        cp > 0x1F and
+          (cp < 0x7F or cp > 0x9F) and
+          cp not in [0x061C, 0x200E, 0x200F, 0x2028, 0x2029] and
+          cp not in 0x202A..0x202E and
+          cp not in 0x2066..0x2069,
         into: "",
         do: <<cp::utf8>>
   end
@@ -662,7 +666,7 @@ defmodule Freechat.SSH.Channel do
     :ok
   end
 
-  defp maybe_arm_esc_timer(%__MODULE__{} = state, [], data)
+  defp maybe_arm_esc_timer(%__MODULE__{} = state, data)
        when is_binary(data) and byte_size(data) > 0 do
     if :binary.last(data) == 0x1B do
       ref = Process.send_after(self(), :esc_timeout, @esc_timeout_ms)
@@ -672,7 +676,7 @@ defmodule Freechat.SSH.Channel do
     end
   end
 
-  defp maybe_arm_esc_timer(%__MODULE__{} = state, _events, _data), do: state
+  defp maybe_arm_esc_timer(%__MODULE__{} = state, _data), do: state
 
   defp cancel_esc_timer(%__MODULE__{esc_timer: nil} = state), do: state
 

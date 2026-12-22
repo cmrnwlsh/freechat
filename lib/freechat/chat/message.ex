@@ -157,6 +157,7 @@ defmodule Freechat.Chat.Message do
     changeset
     |> put_change(:body, trimmed)
     |> validate_length(:body, min: 1, max: 4000)
+    |> validate_length(:body, max: 16_384, count: :bytes)
   end
 
   defp validate_uuid(changeset, field) do

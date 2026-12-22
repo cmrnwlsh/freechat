@@ -207,9 +207,13 @@ defmodule FreechatWeb.AttachmentControllerTest do
         assert resp.resp_body == bytes
         assert get_resp_header(resp, "content-type") == [mime]
         assert get_resp_header(resp, "x-content-type-options") == ["nosniff"]
-        assert get_resp_header(resp, "content-security-policy") == ["default-src 'none'; sandbox"]
+
+        assert get_resp_header(resp, "content-security-policy") == [
+                 "default-src 'none'; frame-ancestors 'none'; sandbox"
+               ]
+
         assert get_resp_header(resp, "etag") == [~s("#{att.sha256}")]
-        assert get_resp_header(resp, "cache-control") == ["private, max-age=31536000, immutable"]
+        assert get_resp_header(resp, "cache-control") == ["private, no-cache"]
 
         assert get_resp_header(resp, "content-disposition") == [
                  ~s(inline; filename="#{filename}")
@@ -257,9 +261,12 @@ defmodule FreechatWeb.AttachmentControllerTest do
       assert resp.resp_body == ""
       assert get_resp_header(resp, "content-type") == ["image/png"]
       assert get_resp_header(resp, "etag") == [~s("#{att.sha256}")]
-      assert get_resp_header(resp, "cache-control") == ["private, max-age=31536000, immutable"]
+      assert get_resp_header(resp, "cache-control") == ["private, no-cache"]
       assert get_resp_header(resp, "x-content-type-options") == ["nosniff"]
-      assert get_resp_header(resp, "content-security-policy") == ["default-src 'none'; sandbox"]
+
+      assert get_resp_header(resp, "content-security-policy") == [
+               "default-src 'none'; frame-ancestors 'none'; sandbox"
+             ]
     end
 
     test "does not consume pending session flash on concurrent media fetch", %{
@@ -296,7 +303,7 @@ defmodule FreechatWeb.AttachmentControllerTest do
       media_resp = get(authed_conn, ~p"/attachments/#{att.id}")
 
       assert get_resp_header(media_resp, "content-security-policy") == [
-               "default-src 'none'; sandbox"
+               "default-src 'none'; frame-ancestors 'none'; sandbox"
              ]
     end
   end
@@ -422,9 +429,12 @@ defmodule FreechatWeb.AttachmentControllerTest do
         assert resp.status == 304
         assert resp.resp_body == ""
         assert get_resp_header(resp, "etag") == [~s("#{att.sha256}")]
-        assert get_resp_header(resp, "cache-control") == ["private, max-age=31536000, immutable"]
+        assert get_resp_header(resp, "cache-control") == ["private, no-cache"]
         assert get_resp_header(resp, "x-content-type-options") == ["nosniff"]
-        assert get_resp_header(resp, "content-security-policy") == ["default-src 'none'; sandbox"]
+
+        assert get_resp_header(resp, "content-security-policy") == [
+                 "default-src 'none'; frame-ancestors 'none'; sandbox"
+               ]
       end
 
       multi_header_conn = %{
@@ -542,7 +552,7 @@ defmodule FreechatWeb.AttachmentControllerTest do
       assert get_resp_header(resp, "x-injected") == []
 
       [cd] = get_resp_header(resp, "content-disposition")
-      assert String.starts_with?(cd, ~s(inline; filename="))
+      assert String.starts_with?(cd, ~s(attachment; filename="))
       refute cd =~ "\r"
       refute cd =~ "\n"
       assert Enum.all?(String.to_charlist(cd), &(&1 in 0x20..0x7E))

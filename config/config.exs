@@ -44,9 +44,12 @@ config :freechat, :rate_limits,
   web_login: {10, 60_000},
   web_login_ip: {30, 60_000},
   web_register: {5, 60_000},
+  web_password_update: {5, 60_000},
   ssh_auth: {10, 60_000},
   ssh_auth_ip: {20, 60_000},
   ssh_auth_global: {60, 60_000},
+  ssh_pubkey: {60, 60_000},
+  ssh_pubkey_global: {300, 60_000},
   chat_message: {25, 10_000},
   chat_reaction: {40, 10_000},
   image_upload: {10, 60_000}
@@ -83,6 +86,21 @@ config :tailwind,
     cd: Path.expand("..", __DIR__),
     env: %{"NODE_PATH" => [Path.expand("../deps", __DIR__), Mix.Project.build_path()]}
   ]
+
+if to_string(:erlang.system_info(:system_architecture)) =~ "android" do
+  config :tailwind, target: "linux-arm64-musl"
+
+  termux_alpine_rootfs =
+    "/data/data/com.termux/files/usr/var/lib/proot-distro/containers/alpine/rootfs"
+
+  termux_tailwind_bin = Path.expand("../_build/tailwind-linux-arm64-musl-4.0.9", __DIR__)
+
+  if File.dir?(termux_alpine_rootfs) and File.exists?(termux_tailwind_bin) do
+    config :tailwind,
+      path: Path.expand("../scripts/termux-tailwind.sh", __DIR__),
+      version_check: false
+  end
+end
 
 config :logger, :default_formatter,
   format: "$time $metadata[$level] $message\n",

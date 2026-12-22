@@ -2432,6 +2432,114 @@ defmodule Freechat.TUI.ChatAppTest do
       refute state.notice =~ "\e"
       refute state.notice =~ "\n"
     end
+
+    test "handles crashed ImageCache decode task :DOWN by releasing slot and draining pending_image_ids" do
+      [general, _random] = Chat.ensure_default_rooms!()
+      alice = create_user!("down_alice")
+      bob = create_user!("down_bob")
+      bob_scope = Scope.for_user(bob)
+      png = File.read!(@logo_path)
+      test_pid = self()
+
+      {:ok, m1} =
+        Chat.send_message(bob_scope, general.id, "img-1", :web,
+          attachments: [%{filename: "d1.png", data: png}]
+        )
+
+      {:ok, m2} =
+        Chat.send_message(bob_scope, general.id, "img-2", :web,
+          attachments: [%{filename: "d2.png", data: png}]
+        )
+
+      [att1] = m1.attachments
+      [att2] = m2.attachments
+
+      {:ok, state} = ChatApp.mount(ssh_user: alice.username, initial_image_protocol: :halfblocks)
+      :ok = ChatApp.terminate(:normal, state)
+
+      blocking_fetch = fn _scope, id ->
+        send(test_pid, {:chat_app_worker_started, id, self()})
+
+        receive do
+          :never -> {:ok, <<>>}
+        end
+      end
+
+      # Unrelated :DOWN is a safe no-op
+      assert {:noreply, ^state} =
+               ChatApp.handle_info({:DOWN, make_ref(), :process, self(), :normal}, state)
+
+      # Case 1: crashed task for an attachment still in the room stores error and drains pending queue
+      cache =
+        ImageCache.new(max_entries: 1)
+        |> ImageCache.request(att1.id, state.scope, fetch_fn: blocking_fetch)
+
+      assert_receive {:chat_app_worker_started, id1, _}, 2_000
+      assert id1 == att1.id
+      outer1 = Map.fetch!(cache.in_flight_pids, att1.id)
+
+      state = %{state | image_cache: cache, pending_image_ids: [att2.id]}
+
+      Process.exit(outer1, :kill)
+      assert_receive {:DOWN, ref1, :process, ^outer1, :killed}, 2_000
+
+      {:noreply, state} = ChatApp.handle_info({:DOWN, ref1, :process, outer1, :killed}, state)
+      assert ImageCache.lookup(state.image_cache, att1.id) == {:error, {:exit, :killed}}
+      assert ImageCache.lookup(state.image_cache, att2.id) == :loading
+      assert state.pending_image_ids == []
+
+      # Clean up the drained att2 task (it uses the real DB fetch/decode)
+      :ok = ChatApp.terminate(:normal, state)
+
+      # Case 2: crashed task for an attachment no longer in the room is deleted without caching an error
+      gone_id = "gone-att-id"
+
+      gone_cache =
+        ImageCache.new(max_entries: 1)
+        |> ImageCache.request(gone_id, state.scope, fetch_fn: blocking_fetch)
+
+      assert_receive {:chat_app_worker_started, ^gone_id, _}, 2_000
+      gone_outer = Map.fetch!(gone_cache.in_flight_pids, gone_id)
+      state = %{state | image_cache: gone_cache, pending_image_ids: []}
+
+      Process.exit(gone_outer, :kill)
+      assert_receive {:DOWN, ref_gone, :process, ^gone_outer, :killed}, 2_000
+
+      {:noreply, state} =
+        ChatApp.handle_info({:DOWN, ref_gone, :process, gone_outer, :killed}, state)
+
+      assert ImageCache.lookup(state.image_cache, gone_id) == :miss
+      assert MapSet.size(state.image_cache.in_flight) == 0
+      assert state.image_cache.in_flight_monitors == %{}
+      :ok = ChatApp.terminate(:normal, state)
+    end
+
+    test "scrubbed dual-topic public_user broadcast preserves bell_mode and private fields" do
+      Chat.ensure_default_rooms!()
+      alice = create_user!("tui_dual_topic_alice")
+      alice_scope = Scope.for_user(alice)
+      {:ok, alice} = Accounts.update_ssh_bell_mode(alice_scope, :all)
+      orig_hash = alice.hashed_password
+      assert is_binary(orig_hash)
+
+      {:ok, state} = ChatApp.mount(ssh_user: alice.username)
+      assert state.bell_mode == :all
+
+      scrubbed = %{
+        alice
+        | display_name: "Alice Public",
+          hashed_password: nil,
+          ssh_password_enabled: false,
+          ssh_bell_mode: :off
+      }
+
+      {:noreply, updated} = ChatApp.handle_info({:user_profile_updated, scrubbed}, state)
+      assert updated.user.display_name == "Alice Public"
+      assert updated.user.hashed_password == orig_hash
+      assert updated.user.ssh_password_enabled == alice.ssh_password_enabled
+      assert updated.user.ssh_bell_mode == :all
+      assert updated.bell_mode == :all
+    end
   end
 
   defp find_screen_row(screen, needle) do

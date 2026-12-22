@@ -165,7 +165,8 @@ defmodule FreechatWeb.ComposerComponents do
 
     active_entries =
       Enum.reject(assigns.upload.entries, fn entry ->
-        entry.cancelled? or entry_consumed?(entry, consumed_refs)
+        entry.cancelled? or entry_consumed?(entry, consumed_refs) or
+          dead_upload_channel?(assigns.upload, entry)
       end)
 
     upload_level_errors = upload_errors(assigns.upload)
@@ -391,6 +392,16 @@ defmodule FreechatWeb.ComposerComponents do
   end
 
   defp entry_consumed?(_entry, _other), do: false
+
+  defp dead_upload_channel?(%{entry_refs_to_pids: refs_to_pids}, entry)
+       when is_map(refs_to_pids) do
+    case Map.get(refs_to_pids, entry.ref) do
+      pid when is_pid(pid) -> node(pid) == node() and not Process.alive?(pid)
+      _ -> false
+    end
+  end
+
+  defp dead_upload_channel?(_upload, _entry), do: false
 
   defp format_max_bytes(bytes) when is_integer(bytes) and bytes >= 1_000_000 do
     if rem(bytes, 1_000_000) == 0 do

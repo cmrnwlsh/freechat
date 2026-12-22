@@ -128,17 +128,30 @@ defmodule Freechat.TUI.TextWrap do
   collapses newlines and tabs into spaces, strips C0/DEL/C1 and Unicode bidi
   control characters, and caps length at `max_chars` graphemes.
   """
-  @spec sanitize_paste(term(), integer()) :: String.t()
-  def sanitize_paste(content, max_chars)
+  @spec sanitize_paste(term(), integer(), integer() | nil) :: String.t()
+  def sanitize_paste(content, max_chars, max_bytes \\ 16_384)
+
+  def sanitize_paste(content, max_chars, max_bytes)
       when is_binary(content) and is_integer(max_chars) and max_chars > 0 do
-    content
-    |> drop_invalid_utf8()
-    |> String.replace(~r/(?:\r\n|\r|\n|\t)+/, " ")
-    |> strip_input_controls()
-    |> String.slice(0, max_chars)
+    capped =
+      if is_integer(max_bytes) and max_bytes > 0 and byte_size(content) > max_bytes do
+        truncate_utf8_bytes(content, max_bytes)
+      else
+        content
+      end
+
+    if is_integer(max_bytes) and max_bytes <= 0 do
+      ""
+    else
+      capped
+      |> drop_invalid_utf8()
+      |> String.replace(~r/(?:\r\n|\r|\n|\t)+/, " ")
+      |> strip_input_controls()
+      |> String.slice(0, max_chars)
+    end
   end
 
-  def sanitize_paste(_content, _max_chars), do: ""
+  def sanitize_paste(_content, _max_chars, _max_bytes), do: ""
 
   @doc """
   Returns `true` when `code` is a valid UTF-8 single-grapheme key free of
@@ -266,14 +279,14 @@ defmodule Freechat.TUI.TextWrap do
 
   defp strip_controls_keeping_newline(str) do
     for <<cp::utf8 <- str>>,
-        cp == ?\n or (cp > 0x1F and (cp < 0x7F or cp > 0x9F)),
+        cp == ?\n or not bidi_or_line_control?(cp),
         into: "",
         do: <<cp::utf8>>
   end
 
   defp strip_all_controls(str) do
     for <<cp::utf8 <- str>>,
-        cp > 0x1F and (cp < 0x7F or cp > 0x9F),
+        not bidi_or_line_control?(cp),
         into: "",
         do: <<cp::utf8>>
   end
@@ -291,12 +304,24 @@ defmodule Freechat.TUI.TextWrap do
 
   defp contains_input_control?(<<>>), do: false
 
-  defp input_control_codepoint?(cp) do
+  defp bidi_or_line_control?(cp) do
     cp <= 0x1F or
       (cp >= 0x7F and cp <= 0x9F) or
-      cp in [0x061C, 0x200E, 0x200F] or
+      cp in [0x061C, 0x200E, 0x200F, 0x2028, 0x2029] or
       cp in 0x202A..0x202E or
       cp in 0x2066..0x2069
+  end
+
+  defp input_control_codepoint?(cp), do: bidi_or_line_control?(cp)
+
+  defp truncate_utf8_bytes(bin, max_bytes) do
+    slice = binary_part(bin, 0, max_bytes)
+
+    if String.valid?(slice) do
+      slice
+    else
+      slice |> String.chunk(:valid) |> Enum.filter(&String.valid?/1) |> IO.iodata_to_binary()
+    end
   end
 
   defp cluster_width(first, rest) do

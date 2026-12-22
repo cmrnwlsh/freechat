@@ -9,7 +9,9 @@ defmodule FreechatWeb.UserSettingsLive do
   alias Freechat.Accounts
   alias Freechat.Accounts.{User, UserSSHKey}
   alias Freechat.Chat
+  alias FreechatWeb.Params
   alias FreechatWeb.Presence
+  alias FreechatWeb.ProfileSync
   alias FreechatWeb.SSHCommand
   alias Phoenix.PubSub
 
@@ -266,6 +268,7 @@ defmodule FreechatWeb.UserSettingsLive do
               type="password"
               label="Current Password"
               value={@current_password}
+              errors={Enum.map(@password_form[:current_password].errors, &translate_error/1)}
               autocomplete="current-password"
               required
             />
@@ -459,7 +462,7 @@ defmodule FreechatWeb.UserSettingsLive do
   end
 
   def handle_event("validate_ssh_key", %{"ssh_key" => params}, socket) when is_map(params) do
-    if valid_utf8_params?(params) do
+    if Params.valid_utf8?(params) do
       changeset =
         %UserSSHKey{}
         |> Accounts.change_user_ssh_key(params)
@@ -472,7 +475,7 @@ defmodule FreechatWeb.UserSettingsLive do
   end
 
   def handle_event("add_ssh_key", %{"ssh_key" => params}, socket) when is_map(params) do
-    if valid_utf8_params?(params) do
+    if Params.valid_utf8?(params) do
       create_ssh_key(socket, params)
     else
       {:noreply, socket}
@@ -525,7 +528,7 @@ defmodule FreechatWeb.UserSettingsLive do
         socket
       )
       when is_binary(curr) and is_map(user_params) do
-    if String.valid?(curr) and valid_utf8_params?(user_params) do
+    if String.valid?(curr) and Params.valid_utf8?(user_params) do
       changeset =
         socket.assigns.current_user
         |> Accounts.change_user_password(user_params)
@@ -546,7 +549,7 @@ defmodule FreechatWeb.UserSettingsLive do
         socket
       )
       when is_binary(curr) and is_map(user_params) do
-    if String.valid?(curr) and valid_utf8_params?(user_params) do
+    if String.valid?(curr) and Params.valid_utf8?(user_params) do
       do_update_password(socket, curr, user_params)
     else
       {:noreply, socket}
@@ -560,11 +563,22 @@ defmodule FreechatWeb.UserSettingsLive do
         {:user_profile_updated, %User{id: user_id} = updated_user},
         %{assigns: %{current_user: %{id: user_id} = current_user}} = socket
       ) do
-    if stale_user_update?(updated_user, current_user) do
+    updated_user = ProfileSync.preserve_own_private_fields(updated_user, current_user)
+
+    if ProfileSync.stale_user_update?(updated_user, current_user) do
       {:noreply, socket}
     else
       {:noreply, apply_user_profile_update(socket, updated_user, current_user)}
     end
+  end
+
+  def handle_info(:force_self_disconnect, socket) do
+    if socket.assigns[:pending_self_disconnect] and
+         is_binary(socket.assigns[:session_live_socket_id]) do
+      FreechatWeb.Endpoint.broadcast(socket.assigns.session_live_socket_id, "disconnect", %{})
+    end
+
+    {:noreply, socket}
   end
 
   def handle_info(_msg, socket), do: {:noreply, socket}
@@ -610,13 +624,6 @@ defmodule FreechatWeb.UserSettingsLive do
     |> assign(:current_scope, %{scope | user: updated_user})
     |> assign(:profile_form, profile_form)
   end
-
-  defp stale_user_update?(%User{updated_at: incoming}, %User{updated_at: current})
-       when not is_nil(incoming) and not is_nil(current) do
-    DateTime.compare(incoming, current) == :lt
-  end
-
-  defp stale_user_update?(_incoming, _current), do: false
 
   defp create_ssh_key(socket, params) do
     scope = socket.assigns.current_scope
@@ -665,10 +672,29 @@ defmodule FreechatWeb.UserSettingsLive do
 
   defp do_update_password(socket, curr, user_params) do
     user = socket.assigns.current_user
+
+    case Freechat.RateLimiter.check_rate(:web_password_update, user.id) do
+      :ok ->
+        execute_password_update(socket, user, curr, user_params)
+
+      {:error, :rate_limited} ->
+        {:noreply,
+         put_flash(
+           socket,
+           :error,
+           "Too many password change attempts. Please wait a minute and try again."
+         )}
+    end
+  end
+
+  defp execute_password_update(socket, user, curr, user_params) do
+    scope = socket.assigns.current_scope
     opts = [exclude_token: socket.assigns[:session_token]]
 
     case Accounts.update_user_password(user, curr, user_params, opts) do
       {:ok, updated_user} ->
+        Process.send_after(self(), :force_self_disconnect, 5_000)
+
         password_form =
           updated_user
           |> Accounts.change_user_password(user_params)
@@ -676,6 +702,8 @@ defmodule FreechatWeb.UserSettingsLive do
 
         {:noreply,
          socket
+         |> assign(:current_user, updated_user)
+         |> assign(:current_scope, %{scope | user: updated_user})
          |> assign(:current_password, curr)
          |> assign(:pending_self_disconnect, true)
          |> assign(:trigger_submit, true)
@@ -690,7 +718,7 @@ defmodule FreechatWeb.UserSettingsLive do
   end
 
   defp valid_profile_params?(params) when is_map(params) do
-    valid_utf8_params?(params) and
+    Params.valid_utf8?(params) and
       Enum.all?(@profile_param_keys, fn key ->
         case Map.fetch(params, key) do
           {:ok, value} -> (is_binary(value) and String.valid?(value)) or is_nil(value)
@@ -698,20 +726,6 @@ defmodule FreechatWeb.UserSettingsLive do
         end
       end)
   end
-
-  defp valid_profile_params?(_params), do: false
-
-  defp valid_utf8_params?(value) when is_binary(value), do: String.valid?(value)
-
-  defp valid_utf8_params?(value) when is_map(value) do
-    Enum.all?(value, fn {k, v} -> valid_utf8_params?(k) and valid_utf8_params?(v) end)
-  end
-
-  defp valid_utf8_params?(value) when is_list(value) do
-    Enum.all?(value, &valid_utf8_params?/1)
-  end
-
-  defp valid_utf8_params?(_value), do: true
 
   defp form_params(%{params: params}) when is_map(params), do: params
   defp form_params(_form), do: %{}

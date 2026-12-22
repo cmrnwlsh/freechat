@@ -32,6 +32,7 @@ defmodule Freechat.TUI.ChatApp do
   @default_bell_cooldown_ms 1_500
   @max_belled_message_ids 32
   @max_composer_chars 4_000
+  @max_composer_bytes 16_384
   @default_font_size {10, 20}
   @concrete_protocols [:halfblocks, :kitty, :sixel, :iterm2]
   @quick_reaction_keys %{"1" => 0, "2" => 1, "3" => 2, "4" => 3, "5" => 4, "6" => 5}
@@ -78,8 +79,9 @@ defmodule Freechat.TUI.ChatApp do
 
   def handle_event(%Paste{content: content}, %{popup: nil, focus: :composer} = state)
       when is_binary(content) do
-    remaining = max(@max_composer_chars - String.length(state.input_value), 0)
-    clean = TextWrap.sanitize_paste(content, remaining)
+    remaining_chars = max(@max_composer_chars - String.length(state.input_value), 0)
+    remaining_bytes = max(@max_composer_bytes - byte_size(state.input_value), 0)
+    clean = TextWrap.sanitize_paste(content, remaining_chars, remaining_bytes)
 
     if clean != "" do
       :ok = ExRatatui.text_input_insert_str(state.input, clean)
@@ -210,6 +212,11 @@ defmodule Freechat.TUI.ChatApp do
     {:noreply, %{state | image_cache: cache, pending_image_ids: pending}}
   end
 
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
+    {cache, pending} = apply_image_cache_down(state, ref, reason)
+    {:noreply, %{state | image_cache: cache, pending_image_ids: pending}}
+  end
+
   def handle_info({:ssh_font_size, font_size}, state) do
     next_font = normalize_font_size(font_size)
 
@@ -267,6 +274,10 @@ defmodule Freechat.TUI.ChatApp do
        | online_users: online,
          selected_user_idx: min(state.selected_user_idx, max_idx)
      }}
+  end
+
+  def handle_info({:disconnect_ssh_sessions, user_id}, %{user: %{id: user_id}} = state) do
+    {:stop, state}
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
@@ -455,7 +466,11 @@ defmodule Freechat.TUI.ChatApp do
 
   defp apply_active_room_message(state, message) do
     already_present? = Enum.any?(state.messages, &(&1.id == message.id))
-    _ = Chat.mark_room_read(state.scope, message.room_id)
+
+    if not already_present? and message.user_id != state.user.id do
+      _ = Chat.mark_room_read(state.scope, message.room_id)
+    end
+
     rooms = Chat.list_sidebar_rooms(state.scope)
     typing_users = Map.delete(state.typing_users, message.user_id)
 
@@ -747,6 +762,8 @@ defmodule Freechat.TUI.ChatApp do
   end
 
   defp apply_user_profile_update(state, %User{} = updated) do
+    updated = preserve_own_private_fields(updated, state.user)
+
     cond do
       stale_profile_update?(updated, state) ->
         state
@@ -758,6 +775,20 @@ defmodule Freechat.TUI.ChatApp do
         do_apply_user_profile_update(state, updated)
     end
   end
+
+  defp preserve_own_private_fields(
+         %User{id: id, hashed_password: nil} = updated,
+         %User{id: id} = current
+       ) do
+    %{
+      updated
+      | hashed_password: current.hashed_password,
+        ssh_password_enabled: current.ssh_password_enabled,
+        ssh_bell_mode: current.ssh_bell_mode
+    }
+  end
+
+  defp preserve_own_private_fields(updated, _current), do: updated
 
   defp do_apply_user_profile_update(state, %User{} = updated) do
     state = maybe_update_self_user(state, updated)
@@ -992,16 +1023,13 @@ defmodule Freechat.TUI.ChatApp do
     %{state | autocomplete_dismissed: true}
   end
 
-  defp handle_focused_key(%Key{} = key, %{focus: :rooms} = state) do
-    handle_rooms_key(key.code, state)
-  end
-
-  defp handle_focused_key(%Key{} = key, %{focus: :users} = state) do
-    handle_users_key(key.code, state)
-  end
-
-  defp handle_focused_key(%Key{} = key, %{focus: :timeline} = state) do
-    handle_timeline_key(key.code, state)
+  defp handle_focused_key(%Key{modifiers: mods} = key, %{focus: focus} = state)
+       when focus in [:rooms, :users, :timeline] do
+    if is_list(mods) and ("ctrl" in mods or "alt" in mods) do
+      {:noreply, state}
+    else
+      dispatch_pane_key(focus, key.code, state)
+    end
   end
 
   defp handle_focused_key(%Key{} = key, %{focus: :composer} = state) do
@@ -1194,8 +1222,16 @@ defmodule Freechat.TUI.ChatApp do
     handle_composer_char(code, mods, state)
   end
 
+  defp dispatch_pane_key(:rooms, code, state), do: handle_rooms_key(code, state)
+  defp dispatch_pane_key(:users, code, state), do: handle_users_key(code, state)
+  defp dispatch_pane_key(:timeline, code, state), do: handle_timeline_key(code, state)
+
   defp handle_composer_char(code, modifiers, state) do
-    if printable_key?(code, modifiers) and String.length(state.input_value) < @max_composer_chars do
+    within_limits? =
+      String.length(state.input_value) < @max_composer_chars and
+        byte_size(state.input_value) + byte_size(code) <= @max_composer_bytes
+
+    if printable_key?(code, modifiers) and within_limits? do
       :ok = ExRatatui.text_input_handle_key(state.input, code)
       {:noreply, state |> sync_input() |> maybe_broadcast_typing()}
     else
@@ -1775,7 +1811,7 @@ defmodule Freechat.TUI.ChatApp do
 
     {cache, pending} =
       if new_eff == :off do
-        {state.image_cache, []}
+        {ImageCache.reset(state.image_cache), []}
       else
         {ImageCache.prefetch_messages(state.image_cache, state.messages, state.scope,
            protocol: new_eff
@@ -2149,6 +2185,29 @@ defmodule Freechat.TUI.ChatApp do
   end
 
   defp apply_image_cache_result(state, _attachment_id, _generation, _result) do
+    {state.image_cache, state.pending_image_ids}
+  end
+
+  defp apply_image_cache_down(%{image_cache: %ImageCache{} = image_cache} = state, ref, reason) do
+    case ImageCache.handle_down(image_cache, ref, reason) do
+      {:ok, attachment_id, cache} ->
+        cache =
+          if attachment_present_in_room?(state, attachment_id) do
+            cache
+          else
+            ImageCache.delete_many(cache, [attachment_id])
+          end
+
+        cache
+        |> maybe_retry_lightbox_image(state)
+        |> drain_pending_images(state.pending_image_ids, state)
+
+      :ignored ->
+        {image_cache, state.pending_image_ids}
+    end
+  end
+
+  defp apply_image_cache_down(state, _ref, _reason) do
     {state.image_cache, state.pending_image_ids}
   end
 

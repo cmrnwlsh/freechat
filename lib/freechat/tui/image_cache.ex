@@ -16,6 +16,7 @@ defmodule Freechat.TUI.ImageCache do
   alias Freechat.TUI.ImageTaskSupervisor
 
   @default_max_entries 8
+  @default_max_bytes 32 * 1024 * 1024
   @default_max_errors 32
   @default_font_size {10, 20}
   @default_max_rows 8
@@ -25,25 +26,31 @@ defmodule Freechat.TUI.ImageCache do
   @worker_exit_flush_ms 50
 
   defstruct max_entries: @default_max_entries,
+            max_bytes: @default_max_bytes,
             max_errors: @default_max_errors,
             generation: 0,
             seq: 0,
             entries: %{},
+            entry_bytes: %{},
             access: %{},
             errors: %{},
             in_flight: MapSet.new(),
-            in_flight_pids: %{}
+            in_flight_pids: %{},
+            in_flight_monitors: %{}
 
   @type t :: %__MODULE__{
           max_entries: pos_integer(),
+          max_bytes: pos_integer(),
           max_errors: pos_integer(),
           generation: non_neg_integer(),
           seq: non_neg_integer(),
           entries: %{optional(binary()) => ImageWidget.t()},
+          entry_bytes: %{optional(binary()) => non_neg_integer()},
           access: %{optional(binary()) => non_neg_integer()},
           errors: %{optional(binary()) => term()},
           in_flight: MapSet.t(binary()),
-          in_flight_pids: %{optional(binary()) => pid()}
+          in_flight_pids: %{optional(binary()) => pid()},
+          in_flight_monitors: %{optional(reference()) => binary()}
         }
 
   @type lookup_result :: {:ok, ImageWidget.t()} | :loading | {:error, term()} | :miss
@@ -62,6 +69,7 @@ defmodule Freechat.TUI.ImageCache do
   def new(opts \\ []) when is_list(opts) do
     %__MODULE__{
       max_entries: positive_int(Keyword.get(opts, :max_entries), @default_max_entries),
+      max_bytes: positive_int(Keyword.get(opts, :max_bytes), @default_max_bytes),
       max_errors: positive_int(Keyword.get(opts, :max_errors), @default_max_errors)
     }
   end
@@ -80,10 +88,12 @@ defmodule Freechat.TUI.ImageCache do
       | generation: cache.generation + 1,
         seq: 0,
         entries: %{},
+        entry_bytes: %{},
         access: %{},
         errors: %{},
         in_flight: MapSet.new(),
-        in_flight_pids: %{}
+        in_flight_pids: %{},
+        in_flight_monitors: %{}
     }
   end
 
@@ -104,6 +114,8 @@ defmodule Freechat.TUI.ImageCache do
     if ids == [] do
       cache
     else
+      in_flight_monitors = demonitor_attachment_ids(cache.in_flight_monitors, ids)
+
       ids
       |> Enum.map(&Map.get(cache.in_flight_pids, &1))
       |> stop_tasks()
@@ -111,10 +123,12 @@ defmodule Freechat.TUI.ImageCache do
       %{
         cache
         | entries: Map.drop(cache.entries, ids),
+          entry_bytes: Map.drop(cache.entry_bytes, ids),
           access: Map.drop(cache.access, ids),
           errors: Map.drop(cache.errors, ids),
           in_flight: Enum.reduce(ids, cache.in_flight, &MapSet.delete(&2, &1)),
-          in_flight_pids: Map.drop(cache.in_flight_pids, ids)
+          in_flight_pids: Map.drop(cache.in_flight_pids, ids),
+          in_flight_monitors: in_flight_monitors
       }
     end
   end
@@ -127,11 +141,13 @@ defmodule Freechat.TUI.ImageCache do
   """
   @spec cancel_in_flight(t()) :: t()
   def cancel_in_flight(%__MODULE__{} = cache) do
+    Enum.each(Map.keys(cache.in_flight_monitors), &Process.demonitor(&1, [:flush]))
+
     cache.in_flight_pids
     |> Map.values()
     |> stop_tasks()
 
-    %{cache | in_flight: MapSet.new(), in_flight_pids: %{}}
+    %{cache | in_flight: MapSet.new(), in_flight_pids: %{}, in_flight_monitors: %{}}
   end
 
   @doc """
@@ -238,21 +254,26 @@ defmodule Freechat.TUI.ImageCache do
       when is_binary(attachment_id) and attachment_id != "" do
     next_seq = cache.seq + 1
     entries = Map.put(cache.entries, attachment_id, image)
+    entry_bytes = Map.put(cache.entry_bytes, attachment_id, estimate_image_bytes(image))
     errors = Map.delete(cache.errors, attachment_id)
     access = Map.put(cache.access, attachment_id, next_seq)
     in_flight = MapSet.delete(cache.in_flight, attachment_id)
     in_flight_pids = Map.delete(cache.in_flight_pids, attachment_id)
+    in_flight_monitors = demonitor_attachment_ids(cache.in_flight_monitors, [attachment_id])
 
-    {entries, access} = evict_if_over(entries, access, cache.max_entries)
+    {entries, entry_bytes, access} =
+      evict_entries_over(entries, entry_bytes, access, cache.max_entries, cache.max_bytes)
 
     %{
       cache
       | seq: next_seq,
         entries: entries,
+        entry_bytes: entry_bytes,
         errors: errors,
         access: access,
         in_flight: in_flight,
-        in_flight_pids: in_flight_pids
+        in_flight_pids: in_flight_pids,
+        in_flight_monitors: in_flight_monitors
     }
   end
 
@@ -267,6 +288,33 @@ defmodule Freechat.TUI.ImageCache do
   end
 
   def put_result(%__MODULE__{} = cache, _attachment_id, _result_gen, _result), do: cache
+
+  @doc """
+  Handles a `:DOWN` monitor message for a tracked in-flight decode task.
+
+  If `ref` matches an active in-flight task, removes it from `in_flight`,
+  `in_flight_pids`, and `in_flight_monitors`, records `{:error, {:exit, reason}}`
+  so the concurrency slot is released without triggering a retry storm, and
+  returns `{:ok, attachment_id, updated_cache}`.
+
+  Returns `:ignored` when `ref` does not match an active in-flight task.
+  """
+  @spec handle_down(t(), term(), term()) :: {:ok, binary(), t()} | :ignored
+  def handle_down(%__MODULE__{} = cache, ref, reason) when is_reference(ref) do
+    case Map.pop(cache.in_flight_monitors, ref) do
+      {nil, _monitors} ->
+        :ignored
+
+      {attachment_id, monitors} ->
+        updated_cache =
+          %{cache | in_flight_monitors: monitors}
+          |> store_error(attachment_id, {:exit, reason})
+
+        {:ok, attachment_id, updated_cache}
+    end
+  end
+
+  def handle_down(%__MODULE__{}, _ref, _reason), do: :ignored
 
   @doc """
   Computes the deterministic inline thumbnail row height for an attachment from
@@ -339,12 +387,20 @@ defmodule Freechat.TUI.ImageCache do
 
     case start_async(task_starter, work) do
       {:ok, pid} ->
-        in_flight_pids = track_in_flight_pid(cache.in_flight_pids, attachment_id, pid, caller)
+        {in_flight_pids, in_flight_monitors} =
+          track_in_flight_task(
+            cache.in_flight_pids,
+            cache.in_flight_monitors,
+            attachment_id,
+            pid,
+            caller
+          )
 
         %{
           cache
           | in_flight: MapSet.put(cache.in_flight, attachment_id),
-            in_flight_pids: in_flight_pids
+            in_flight_pids: in_flight_pids,
+            in_flight_monitors: in_flight_monitors
         }
 
       {:error, reason} ->
@@ -352,12 +408,37 @@ defmodule Freechat.TUI.ImageCache do
     end
   end
 
-  defp track_in_flight_pid(pids, attachment_id, pid, caller)
+  defp track_in_flight_task(pids, monitors, attachment_id, pid, caller)
        when is_pid(pid) and pid != self() and pid != caller do
-    Map.put(pids, attachment_id, pid)
+    next_pids = Map.put(pids, attachment_id, pid)
+
+    next_monitors =
+      if caller == self() do
+        Map.put(monitors, Process.monitor(pid), attachment_id)
+      else
+        monitors
+      end
+
+    {next_pids, next_monitors}
   end
 
-  defp track_in_flight_pid(pids, _attachment_id, _pid, _caller), do: pids
+  defp track_in_flight_task(pids, monitors, _attachment_id, _pid, _caller), do: {pids, monitors}
+
+  defp demonitor_attachment_ids(monitors, ids) when map_size(monitors) == 0 or ids == [],
+    do: monitors
+
+  defp demonitor_attachment_ids(monitors, ids) do
+    id_set = MapSet.new(ids)
+
+    Enum.reduce(monitors, monitors, fn {ref, att_id}, acc ->
+      if MapSet.member?(id_set, att_id) do
+        Process.demonitor(ref, [:flush])
+        Map.delete(acc, ref)
+      else
+        acc
+      end
+    end)
+  end
 
   defp run_monitored_fetch_decode(%{caller: caller} = task_opts) do
     if caller_alive?(caller) do
@@ -469,7 +550,6 @@ defmodule Freechat.TUI.ImageCache do
 
   defp stop_tasks(pids) do
     me = self()
-    sup_pid = Process.whereis(ImageTaskSupervisor)
 
     targets =
       pids
@@ -477,47 +557,35 @@ defmodule Freechat.TUI.ImageCache do
       |> Enum.uniq()
       |> Enum.map(fn pid -> {pid, Process.monitor(pid)} end)
 
-    Enum.each(targets, fn {pid, _mref} -> signal_task_shutdown(sup_pid, pid) end)
-    Enum.each(targets, fn {pid, mref} -> await_task_down(pid, mref) end)
+    # Signal tasks directly instead of calling Task.Supervisor.terminate_child/2
+    # so a slow Rustler NIF decode cannot head-of-line block the global supervisor.
+    Enum.each(targets, fn {pid, _mref} -> Process.exit(pid, :shutdown) end)
+    pending = Map.new(targets, fn {pid, mref} -> {mref, pid} end)
+
+    remaining = await_tasks_down(pending, deadline_ms())
+
+    if map_size(remaining) > 0 do
+      Enum.each(remaining, fn {_mref, pid} -> Process.exit(pid, :kill) end)
+      still_alive = await_tasks_down(remaining, deadline_ms())
+      Enum.each(still_alive, fn {mref, _pid} -> Process.demonitor(mref, [:flush]) end)
+    end
+
     :ok
   end
 
-  defp signal_task_shutdown(sup_pid, pid) when is_pid(sup_pid) do
-    case terminate_supervised_child(sup_pid, pid) do
-      :ok -> :ok
-      {:error, :not_found} -> Process.exit(pid, :shutdown)
-    end
-  end
+  defp deadline_ms, do: System.monotonic_time(:millisecond) + @task_shutdown_timeout_ms
 
-  defp signal_task_shutdown(_sup_pid, pid) do
-    Process.exit(pid, :shutdown)
-  end
+  defp await_tasks_down(pending, _deadline) when map_size(pending) == 0, do: pending
 
-  defp terminate_supervised_child(sup_pid, pid) do
-    Task.Supervisor.terminate_child(sup_pid, pid)
-  catch
-    :exit, _reason -> {:error, :not_found}
-  end
+  defp await_tasks_down(pending, deadline) do
+    remaining_ms = max(deadline - System.monotonic_time(:millisecond), 0)
 
-  defp await_task_down(pid, mref) do
     receive do
-      {:DOWN, ^mref, :process, ^pid, _reason} ->
-        :ok
+      {:DOWN, mref, :process, _pid, _reason} when is_map_key(pending, mref) ->
+        await_tasks_down(Map.delete(pending, mref), deadline)
     after
-      @task_shutdown_timeout_ms ->
-        Process.exit(pid, :kill)
-        await_task_kill(pid, mref)
-    end
-  end
-
-  defp await_task_kill(pid, mref) do
-    receive do
-      {:DOWN, ^mref, :process, ^pid, _reason} ->
-        :ok
-    after
-      @task_shutdown_timeout_ms ->
-        Process.demonitor(mref, [:flush])
-        :ok
+      remaining_ms ->
+        pending
     end
   end
 
@@ -533,7 +601,10 @@ defmodule Freechat.TUI.ImageCache do
   end
 
   defp start_supervised_task(sup_pid, fun) do
-    Task.Supervisor.start_child(sup_pid, fun)
+    case Task.Supervisor.start_child(sup_pid, fun) do
+      {:error, :max_children} -> {:error, :max_children}
+      other -> other
+    end
   catch
     :exit, _reason -> Task.start(fun)
   end
@@ -579,9 +650,11 @@ defmodule Freechat.TUI.ImageCache do
     next_seq = cache.seq + 1
     errors = Map.put(cache.errors, attachment_id, reason)
     entries = Map.delete(cache.entries, attachment_id)
+    entry_bytes = Map.delete(cache.entry_bytes, attachment_id)
     access = Map.put(cache.access, attachment_id, next_seq)
     in_flight = MapSet.delete(cache.in_flight, attachment_id)
     in_flight_pids = Map.delete(cache.in_flight_pids, attachment_id)
+    in_flight_monitors = demonitor_attachment_ids(cache.in_flight_monitors, [attachment_id])
 
     {errors, access} = evict_if_over(errors, access, cache.max_errors)
 
@@ -589,11 +662,57 @@ defmodule Freechat.TUI.ImageCache do
       cache
       | seq: next_seq,
         entries: entries,
+        entry_bytes: entry_bytes,
         errors: errors,
         access: access,
         in_flight: in_flight,
-        in_flight_pids: in_flight_pids
+        in_flight_pids: in_flight_pids,
+        in_flight_monitors: in_flight_monitors
     }
+  end
+
+  defp estimate_image_bytes(%ImageWidget{state: ref} = widget) when is_reference(ref) do
+    case Image.dimensions(widget) do
+      {w, h} when is_integer(w) and w > 0 and is_integer(h) and h > 0 -> w * h * 4
+      _ -> 0
+    end
+  rescue
+    _ -> 0
+  catch
+    _, _ -> 0
+  end
+
+  defp estimate_image_bytes(_widget), do: 0
+
+  defp evict_entries_over(entries, entry_bytes, access, max_entries, max_bytes) do
+    total_bytes = entry_bytes |> Map.values() |> Enum.sum()
+
+    cond do
+      map_size(entries) > max_entries ->
+        lru_key = Enum.min_by(Map.keys(entries), &Map.get(access, &1, 0))
+
+        evict_entries_over(
+          Map.delete(entries, lru_key),
+          Map.delete(entry_bytes, lru_key),
+          Map.delete(access, lru_key),
+          max_entries,
+          max_bytes
+        )
+
+      total_bytes > max_bytes and map_size(entries) > 1 ->
+        lru_key = Enum.min_by(Map.keys(entries), &Map.get(access, &1, 0))
+
+        evict_entries_over(
+          Map.delete(entries, lru_key),
+          Map.delete(entry_bytes, lru_key),
+          Map.delete(access, lru_key),
+          max_entries,
+          max_bytes
+        )
+
+      true ->
+        {entries, entry_bytes, access}
+    end
   end
 
   defp evict_if_over(map, access, limit) when map_size(map) <= limit do

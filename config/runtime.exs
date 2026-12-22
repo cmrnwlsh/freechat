@@ -23,12 +23,38 @@ if config_env() != :test do
 
   litefs_dir = System.get_env("FREECHAT_LITEFS_DIR") || "/litefs"
 
+  parse_pos_int = fn env_var, default ->
+    case System.get_env(env_var) do
+      nil ->
+        default
+
+      raw ->
+        case Integer.parse(String.trim(raw)) do
+          {val, ""} when val > 0 -> val
+          _ -> default
+        end
+    end
+  end
+
+  parse_non_empty_env = fn env_var ->
+    case System.get_env(env_var) do
+      nil ->
+        nil
+
+      raw ->
+        case String.trim(raw) do
+          "" -> nil
+          trimmed -> trimmed
+        end
+    end
+  end
+
   config :freechat, Freechat.DB,
     mode: cluster_mode,
     role: db_role,
     primary_node: primary_node,
     litefs_dir: litefs_dir,
-    rpc_timeout: String.to_integer(System.get_env("FREECHAT_RPC_TIMEOUT_MS") || "10000")
+    rpc_timeout: parse_pos_int.("FREECHAT_RPC_TIMEOUT_MS", 10_000)
 
   cluster_nodes =
     case System.get_env("CLUSTER_NODES") do
@@ -51,19 +77,6 @@ if config_env() != :test do
 
   on_fly? = not is_nil(System.get_env("FLY_APP_NAME"))
 
-  parse_pos_int = fn env_var, default ->
-    case System.get_env(env_var) do
-      nil ->
-        default
-
-      raw ->
-        case Integer.parse(String.trim(raw)) do
-          {val, ""} when val > 0 -> val
-          _ -> default
-        end
-    end
-  end
-
   ssh_enabled =
     case System.get_env("SSH_ENABLED") do
       "false" -> false
@@ -71,7 +84,7 @@ if config_env() != :test do
       _ -> true
     end
 
-  ssh_port = String.to_integer(System.get_env("SSH_PORT") || "2222")
+  ssh_port = parse_pos_int.("SSH_PORT", 2222)
 
   ssh_system_dir =
     case System.get_env("SSH_SYSTEM_DIR") do
@@ -80,12 +93,7 @@ if config_env() != :test do
       dir -> String.to_charlist(dir)
     end
 
-  ssh_public_port =
-    case System.get_env("SSH_PUBLIC_PORT") do
-      nil -> ssh_port
-      "" -> ssh_port
-      value -> String.to_integer(value)
-    end
+  ssh_public_port = parse_pos_int.("SSH_PUBLIC_PORT", ssh_port)
 
   ssh_ipv6_only =
     case System.get_env("SSH_IPV6_ONLY") do
@@ -197,10 +205,12 @@ if config_env() != :test do
          :max_image_upload_bytes,
          parse_pos_int.("MAX_IMAGE_UPLOAD_BYTES", 5_000_000)
 
-  if db_path = System.get_env("DATABASE_PATH") do
+  db_path = parse_non_empty_env.("DATABASE_PATH")
+
+  if db_path do
     config :freechat, Freechat.Repo,
       database: db_path,
-      pool_size: String.to_integer(System.get_env("POOL_SIZE") || "5"),
+      pool_size: parse_pos_int.("POOL_SIZE", 5),
       journal_mode: :wal,
       synchronous: :normal,
       temp_store: :memory,
@@ -209,8 +219,8 @@ if config_env() != :test do
       foreign_keys: :on
   end
 
-  if port_str = System.get_env("PORT") do
-    port = String.to_integer(port_str)
+  if System.get_env("PORT") do
+    port = parse_pos_int.("PORT", 4000)
     endpoint_cfg = Application.get_env(:freechat, FreechatWeb.Endpoint, [])
     http_cfg = Keyword.get(endpoint_cfg, :http, ip: {127, 0, 0, 1}, port: 4000)
 
@@ -224,34 +234,39 @@ if config_env() != :test do
   if config_env() == :prod do
     local_repo? = cluster_mode in [:single, :litefs] or db_role == :primary
 
-    if local_repo? and is_nil(System.get_env("DATABASE_PATH")) do
+    if local_repo? and is_nil(db_path) do
       raise """
-      environment variable DATABASE_PATH is missing.
+      environment variable DATABASE_PATH is missing or blank.
       For example: /var/lib/freechat/freechat.db
       """
     end
 
+    if cluster_mode == :rpc and db_role == :worker and is_nil(primary_node) do
+      raise """
+      environment variable FREECHAT_PRIMARY_NODE is missing for :rpc worker mode.
+      """
+    end
+
     secret_key_base =
-      System.get_env("SECRET_KEY_BASE") ||
-        raise """
-        environment variable SECRET_KEY_BASE is missing.
-        You can generate one by calling: mix phx.gen.secret
-        """
+      case parse_non_empty_env.("SECRET_KEY_BASE") do
+        val when is_binary(val) and byte_size(val) >= 64 ->
+          val
+
+        _ ->
+          raise """
+          environment variable SECRET_KEY_BASE is missing, blank, or shorter than 64 bytes.
+          You can generate one by calling: mix phx.gen.secret
+          """
+      end
 
     host = System.get_env("PHX_HOST") || "localhost"
-    port = String.to_integer(System.get_env("PORT") || "4000")
+    port = parse_pos_int.("PORT", 4000)
 
     default_scheme = if host in ["localhost", "127.0.0.1"], do: "http", else: "https"
     scheme = System.get_env("PHX_SCHEME") || default_scheme
 
     default_url_port = if scheme == "https", do: 443, else: port
-
-    url_port =
-      case System.get_env("PHX_URL_PORT") do
-        nil -> default_url_port
-        "" -> default_url_port
-        value -> String.to_integer(value)
-      end
+    url_port = parse_pos_int.("PHX_URL_PORT", default_url_port)
 
     config :freechat, FreechatWeb.Endpoint,
       url: [host: host, port: url_port, scheme: scheme],

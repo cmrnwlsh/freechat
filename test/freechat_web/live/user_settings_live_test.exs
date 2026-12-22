@@ -192,8 +192,15 @@ defmodule FreechatWeb.UserSettingsLiveTest do
       assert reloaded.status == "Shipping M2"
       assert reloaded.ssh_bell_mode == :all
 
+      public_reloaded = %{
+        reloaded
+        | hashed_password: nil,
+          ssh_password_enabled: true,
+          ssh_bell_mode: :off
+      }
+
       assert_receive {:user_profile_updated, ^reloaded}
-      assert_receive {:from_profiles_topic, ^reloaded}
+      assert_receive {:from_profiles_topic, ^public_reloaded}
       assert_receive {:DOWN, ^watcher_ref, :process, ^watcher, :normal}
 
       assert has_element?(lv, "#user_display_name[value=\"Alice Lovelace\"]")

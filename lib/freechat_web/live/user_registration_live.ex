@@ -9,6 +9,7 @@ defmodule FreechatWeb.UserRegistrationLive do
   alias Freechat.Accounts.User
   alias Freechat.RateLimiter
   alias FreechatWeb.ClientIP
+  alias FreechatWeb.Params
 
   @impl true
   def mount(_params, session, socket) do
@@ -135,10 +136,12 @@ defmodule FreechatWeb.UserRegistrationLive do
   @impl true
   def handle_event("validate", %{"user" => user_params} = params, socket)
       when is_map(user_params) do
-    if valid_utf8_params?(user_params) do
+    if socket.assigns.registration_enabled and Params.valid_utf8?(user_params) do
       changeset =
         %User{}
-        |> Accounts.change_user_registration(user_params)
+        |> Accounts.change_user_registration(user_params,
+          validate_unique: not socket.assigns.invite_required
+        )
         |> Map.put(:action, :validate)
 
       invite_code = safe_utf8_string(Map.get(params, "invite_code"), socket.assigns.invite_code)
@@ -154,7 +157,7 @@ defmodule FreechatWeb.UserRegistrationLive do
   end
 
   def handle_event("save", %{"user" => user_params} = params, socket) when is_map(user_params) do
-    if valid_utf8_params?(user_params) do
+    if Params.valid_utf8?(user_params) do
       do_save_registration(socket, user_params, params)
     else
       {:noreply, socket}
@@ -193,7 +196,7 @@ defmodule FreechatWeb.UserRegistrationLive do
       {:error, :invalid_invite} ->
         changeset =
           %User{}
-          |> Accounts.change_user_registration(user_params)
+          |> Accounts.change_user_registration(user_params, validate_unique: false)
           |> Map.put(:action, :validate)
 
         {:noreply,
@@ -258,18 +261,6 @@ defmodule FreechatWeb.UserRegistrationLive do
   end
 
   defp safe_utf8_string(_value, fallback), do: fallback
-
-  defp valid_utf8_params?(value) when is_binary(value), do: String.valid?(value)
-
-  defp valid_utf8_params?(value) when is_map(value) do
-    Enum.all?(value, fn {k, v} -> valid_utf8_params?(k) and valid_utf8_params?(v) end)
-  end
-
-  defp valid_utf8_params?(value) when is_list(value) do
-    Enum.all?(value, &valid_utf8_params?/1)
-  end
-
-  defp valid_utf8_params?(_value), do: true
 
   defp assign_form(socket, %Ecto.Changeset{} = changeset) do
     form = to_form(changeset, as: "user")

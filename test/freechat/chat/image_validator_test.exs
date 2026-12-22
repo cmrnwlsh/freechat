@@ -3,7 +3,7 @@ defmodule Freechat.Chat.ImageValidatorTest do
 
   import Bitwise
 
-  alias Freechat.Chat.ImageValidator
+  alias Freechat.Chat.{ImageSanitizer, ImageValidator}
 
   @png_3x2_b64 """
   iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGP8zwAFTDAGAwATKQED8NgHhAAAAABJRU5ErkJggg==
@@ -523,6 +523,476 @@ defmodule Freechat.Chat.ImageValidatorTest do
       # Valid VP8X + odd-length ALPH (7 bytes + 1 pad) + VP8 3x2 still decodes cleanly
       assert {:ok, %{content_type: "image/webp", width: 3, height: 2}} =
                ImageValidator.validate(decode_b64(@webp_vp8x_3x2_b64))
+    end
+  end
+
+  describe "stricter JPEG SOF-to-SOS validation" do
+    test "rejects duplicate/oversized SOF, bad Lf, missing SOS, nested SOI, and >512 segments before NIF decode" do
+      handler_id = {:jpeg_sof_sos_spy, make_ref()}
+      parent = self()
+
+      :ok =
+        :telemetry.attach(
+          handler_id,
+          [:ex_ratatui, :image, :decode, :start],
+          fn _ev, _meas, _meta, pid -> send(pid, :nif_decode_started) end,
+          parent
+        )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      small_sof = <<0xFF, 0xC0, 11::16-big, 8, 2::16-big, 3::16-big, 1, 1, 0x11, 0>>
+      big_sof = <<0xFF, 0xC0, 11::16-big, 8, 2::16-big, 4097::16-big, 1, 1, 0x11, 0>>
+      sos = <<0xFF, 0xDA, 8::16-big, 1, 1, 0, 0, 63, 0, 0x3F, 0xFF, 0xD9>>
+
+      # Second SOF that is oversized returns :dimensions_too_large before NIF decode
+      assert {:error, :dimensions_too_large} =
+               ImageValidator.validate(
+                 <<0xFF, 0xD8, small_sof::binary, big_sof::binary, sos::binary>>
+               )
+
+      # Duplicate valid SOF before SOS
+      assert {:error, :invalid_image} =
+               ImageValidator.validate(
+                 <<0xFF, 0xD8, small_sof::binary, small_sof::binary, sos::binary>>
+               )
+
+      # Invalid Lf != 8 + 3 * Nf (length 12 for 1 component)
+      bad_lf_sof = <<0xFF, 0xC0, 12::16-big, 8, 2::16-big, 3::16-big, 1, 1, 0x11, 0, 0>>
+
+      assert {:error, :invalid_image} =
+               ImageValidator.validate(<<0xFF, 0xD8, bad_lf_sof::binary, sos::binary>>)
+
+      # Valid SOF followed by EOI without SOS
+      assert {:error, :invalid_image} =
+               ImageValidator.validate(<<0xFF, 0xD8, small_sof::binary, 0xFF, 0xD9>>)
+
+      # Nested SOI (0xFF 0xD8) before SOS
+      assert {:error, :invalid_image} =
+               ImageValidator.validate(<<0xFF, 0xD8, 0xFF, 0xD8, small_sof::binary, sos::binary>>)
+
+      # >512 header segments before SOS
+      many_coms = :binary.copy(<<0xFF, 0xFE, 2::16-big>>, 513)
+
+      assert {:error, :invalid_image} =
+               ImageValidator.validate(
+                 <<0xFF, 0xD8, many_coms::binary, small_sof::binary, sos::binary>>
+               )
+
+      # SOS with zero scan data bytes
+      empty_sos = <<0xFF, 0xDA, 8::16-big, 1, 1, 0, 0, 63, 0>>
+
+      assert {:error, :invalid_image} =
+               ImageValidator.validate(<<0xFF, 0xD8, small_sof::binary, empty_sos::binary>>)
+
+      refute_received :nif_decode_started
+    end
+  end
+
+  describe "animation frame and cumulative pixel caps" do
+    defp build_gif(frames) do
+      header = <<"GIF89a", 4::16-little, 4::16-little, 0x00, 0, 0>>
+
+      blocks =
+        for {w, h} <- frames, into: <<>> do
+          <<0x2C, 0::16-little, 0::16-little, w::16-little, h::16-little, 0, 2, 1, 0, 0>>
+        end
+
+      header <> blocks <> <<0x3B>>
+    end
+
+    defp build_apng(num_frames, fctl_dims) do
+      sig = <<137, 80, 78, 71, 13, 10, 26, 10>>
+
+      png_chunk = fn type, data ->
+        crc = :erlang.crc32([type, data])
+        <<byte_size(data)::32-big, type::4-binary, data::binary, crc::32-big>>
+      end
+
+      ihdr = png_chunk.("IHDR", <<4::32-big, 4::32-big, 8, 2, 0, 0, 0>>)
+      actl = png_chunk.("acTL", <<num_frames::32-big, 0::32-big>>)
+
+      fctls =
+        fctl_dims
+        |> Enum.with_index()
+        |> Enum.map(fn {{w, h}, idx} ->
+          png_chunk.(
+            "fcTL",
+            <<idx::32-big, w::32-big, h::32-big, 0::32-big, 0::32-big, 1::16-big, 10::16-big, 0,
+              0>>
+          )
+        end)
+
+      IO.iodata_to_binary([sig, ihdr, actl, fctls, png_chunk.("IEND", <<>>)])
+    end
+
+    defp build_animated_webp(frame_dims) do
+      riff_chunk = fn fourcc, payload ->
+        pad = if rem(byte_size(payload), 2) == 1, do: <<0>>, else: <<>>
+        <<fourcc::4-binary, byte_size(payload)::32-little, payload::binary, pad::binary>>
+      end
+
+      vp8x = riff_chunk.("VP8X", <<0x02, 0::24-little, 3::24-little, 3::24-little>>)
+
+      anmfs =
+        Enum.map(frame_dims, fn {w, h} ->
+          riff_chunk.(
+            "ANMF",
+            <<0::24-little, 0::24-little, w - 1::24-little, h - 1::24-little, 10::24-little, 0>>
+          )
+        end)
+
+      body = IO.iodata_to_binary([vp8x | anmfs])
+      <<"RIFF", 4 + byte_size(body)::32-little, "WEBP", body::binary>>
+    end
+
+    test "enforces max_frames and max_total_pixels across GIF, WebP, and APNG before NIF decode" do
+      handler_id = {:frame_cap_spy, make_ref()}
+      parent = self()
+
+      :ok =
+        :telemetry.attach(
+          handler_id,
+          [:ex_ratatui, :image, :decode, :start],
+          fn _ev, _meas, _meta, pid -> send(pid, :nif_decode_started) end,
+          parent
+        )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      # GIF: 0 frames, >max_frames, and cumulative pixel cap
+      assert {:error, :invalid_image} = ImageValidator.validate(build_gif([]))
+
+      assert {:error, :too_many_frames} =
+               ImageValidator.validate(build_gif(List.duplicate({4, 4}, 301)))
+
+      assert {:error, :too_many_frames} =
+               ImageValidator.validate(build_gif(List.duplicate({4, 4}, 4)), max_frames: 3)
+
+      assert {:error, :dimensions_too_large} =
+               ImageValidator.validate(build_gif(List.duplicate({10, 10}, 5)),
+                 max_total_pixels: 400
+               )
+
+      # WebP: >max_frames and cumulative pixel cap
+      assert {:error, :too_many_frames} =
+               ImageValidator.validate(build_animated_webp(List.duplicate({4, 4}, 301)))
+
+      assert {:error, :too_many_frames} =
+               ImageValidator.validate(build_animated_webp(List.duplicate({4, 4}, 4)),
+                 max_frames: 3
+               )
+
+      assert {:error, :dimensions_too_large} =
+               ImageValidator.validate(build_animated_webp(List.duplicate({10, 10}, 5)),
+                 max_total_pixels: 400
+               )
+
+      # APNG: 0 acTL frames, >max_frames via acTL, >max_frames via fcTL, cumulative pixel cap
+      assert {:error, :invalid_image} = ImageValidator.validate(build_apng(0, []))
+
+      assert {:error, :too_many_frames} = ImageValidator.validate(build_apng(301, []))
+
+      assert {:error, :too_many_frames} =
+               ImageValidator.validate(build_apng(2, List.duplicate({4, 4}, 3)), max_frames: 2)
+
+      assert {:error, :dimensions_too_large} =
+               ImageValidator.validate(build_apng(5, List.duplicate({10, 10}, 5)),
+                 max_total_pixels: 400
+               )
+
+      # Invalid options rejected before NIF decode
+      png = decode_b64(@png_3x2_b64)
+      assert {:error, :invalid_image} = ImageValidator.validate(png, max_frames: 0)
+      assert {:error, :invalid_image} = ImageValidator.validate(png, max_frames: :bad)
+      assert {:error, :invalid_image} = ImageValidator.validate(png, max_total_pixels: 0)
+      assert {:error, :invalid_image} = ImageValidator.validate(png, max_total_pixels: -1)
+
+      refute_received :nif_decode_started
+    end
+  end
+
+  describe "ImageSanitizer & validate_and_sanitize/2" do
+    defp build_tiff_exif(orientation, extra_ascii \\ "Canon GPS_SECRET_40.7128N") do
+      extra = extra_ascii <> <<0>>
+      # Two IFD0 entries: Orientation (0x0112) + ImageDescription (0x010E)
+      extra_offset = 8 + 2 + 24 + 4
+
+      <<"MM", 42::16-big, 8::32-big, 2::16-big, 0x010E::16-big, 2::16-big,
+        byte_size(extra)::32-big, extra_offset::32-big, 0x0112::16-big, 3::16-big, 1::32-big,
+        orientation::16-big, 0::16-big, 0::32-big, extra::binary>>
+    end
+
+    defp png_chunk(type, data) do
+      crc = :erlang.crc32([type, data])
+      <<byte_size(data)::32-big, type::4-binary, data::binary, crc::32-big>>
+    end
+
+    defp jpeg_segment(marker, payload) do
+      <<0xFF, marker, byte_size(payload) + 2::16-big, payload::binary>>
+    end
+
+    test "strips JPEG EXIF/GPS/XMP/IPTC/COM/thumbnail/trailing bytes and optionally preserves Orientation" do
+      <<0xFF, 0xD8, rest::binary>> = decode_b64(@jpeg_sof0_3x2_b64)
+      exif_o6 = <<"Exif", 0, 0, build_tiff_exif(6)::binary>>
+      exif_o1 = <<"Exif", 0, 0, build_tiff_exif(1)::binary>>
+      xmp = <<"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta>SECRET_XMP</x:xmpmeta>">>
+      iptc = <<"Photoshop 3.0\0SECRET_IPTC">>
+      icc = <<"ICC_PROFILE\0", 1, 1, "ICCDATA">>
+      adobe = <<"Adobe", 100::16-big, 0::16-big, 0::16-big, 0>>
+
+      dirty_o6 =
+        <<0xFF, 0xD8, jpeg_segment(0xE1, exif_o6)::binary, jpeg_segment(0xE1, xmp)::binary,
+          jpeg_segment(0xED, iptc)::binary, jpeg_segment(0xFE, "SECRET_COMMENT")::binary,
+          jpeg_segment(0xE2, icc)::binary, jpeg_segment(0xEE, adobe)::binary, rest::binary,
+          "TRAILING_POLYGLOT">>
+
+      assert {:ok, clean_o6, meta} = ImageValidator.validate_and_sanitize(dirty_o6)
+      assert meta.content_type == "image/jpeg"
+      assert meta.byte_size == byte_size(clean_o6)
+      assert meta.sha256 == expected_sha256(clean_o6)
+
+      refute clean_o6 =~ "Canon"
+      refute clean_o6 =~ "GPS_SECRET"
+      refute clean_o6 =~ "SECRET_XMP"
+      refute clean_o6 =~ "SECRET_IPTC"
+      refute clean_o6 =~ "SECRET_COMMENT"
+      refute clean_o6 =~ "TRAILING_POLYGLOT"
+      assert clean_o6 =~ "ICC_PROFILE\0"
+      assert clean_o6 =~ "Adobe"
+      assert clean_o6 =~ <<0xFF, 0xE1, 34::16-big, "Exif", 0, 0>>
+      assert ImageSanitizer.extract_exif_orientation(binary_part(clean_o6, 6, 32)) == 6
+      assert {:ok, _} = ExRatatui.Image.new(clean_o6)
+
+      # Orientation=1 and preserve_orientation: false both drop APP1 entirely
+      dirty_o1 =
+        <<0xFF, 0xD8, jpeg_segment(0xE1, exif_o1)::binary, rest::binary>>
+
+      assert {:ok, clean_o1, _} = ImageValidator.validate_and_sanitize(dirty_o1)
+      refute clean_o1 =~ "Exif"
+      assert {:ok, _} = ExRatatui.Image.new(clean_o1)
+
+      assert {:ok, stripped_all, _} =
+               ImageValidator.validate_and_sanitize(dirty_o6, preserve_orientation: false)
+
+      refute stripped_all =~ "Exif"
+      assert {:ok, _} = ExRatatui.Image.new(stripped_all)
+
+      # Clean JPEG is byte-for-byte identical
+      clean_orig = decode_b64(@jpeg_sof0_3x2_b64)
+      assert {:ok, ^clean_orig} = ImageSanitizer.strip_metadata("image/jpeg", clean_orig)
+    end
+
+    test "strips PNG eXIf/tEXt/zTXt/iTXt/tIME/private chunks and trailing bytes" do
+      sig = <<137, 80, 78, 71, 13, 10, 26, 10>>
+      clean_png = decode_b64(@png_3x2_b64)
+
+      <<^sig::binary, ihdr_len::32-big, "IHDR", ihdr_body::binary-size(ihdr_len),
+        ihdr_crc::32-big, rest::binary>> = clean_png
+
+      ihdr = <<ihdr_len::32-big, "IHDR", ihdr_body::binary, ihdr_crc::32-big>>
+
+      dirty_png =
+        IO.iodata_to_binary([
+          sig,
+          ihdr,
+          png_chunk("eXIf", build_tiff_exif(6)),
+          png_chunk("tEXt", <<"Comment", 0, "SecretPrompt">>),
+          png_chunk("zTXt", <<"Desc", 0, 0, "ZIP">>),
+          png_chunk("iTXt", <<"XML:com.adobe.xmp", 0, 0, 0, 0, 0, "XMP_SECRET">>),
+          png_chunk("tIME", <<2026::16-big, 12, 21, 17, 0, 0>>),
+          png_chunk("prIv", "PRIVATE_SECRET"),
+          png_chunk("sRGB", <<0>>),
+          rest,
+          "TRAILING_BYTES"
+        ])
+
+      assert {:ok, sanitized, meta} = ImageValidator.validate_and_sanitize(dirty_png)
+      assert meta.content_type == "image/png"
+      assert meta.byte_size == byte_size(sanitized)
+      assert meta.sha256 == expected_sha256(sanitized)
+
+      refute sanitized =~ "GPS_SECRET"
+      refute sanitized =~ "SecretPrompt"
+      refute sanitized =~ "XMP_SECRET"
+      refute sanitized =~ "PRIVATE_SECRET"
+      refute sanitized =~ "TRAILING_BYTES"
+      assert sanitized =~ "sRGB"
+      assert sanitized =~ "eXIf"
+      assert {:ok, _} = ExRatatui.Image.new(sanitized)
+
+      assert {:ok, no_exif, _} =
+               ImageValidator.validate_and_sanitize(dirty_png, preserve_orientation: false)
+
+      refute no_exif =~ "eXIf"
+      assert {:ok, _} = ExRatatui.Image.new(no_exif)
+
+      # Clean PNG is byte-for-byte identical
+      assert {:ok, ^clean_png} = ImageSanitizer.strip_metadata("image/png", clean_png)
+    end
+
+    test "strips GIF comments, XMP app extension, and trailing bytes while keeping NETSCAPE2.0 and GCE" do
+      clean_gif = decode_b64(@gif89a_9x4_b64)
+      prefix_len = byte_size(clean_gif) - 1
+      <<prefix::binary-size(^prefix_len), 0x3B>> = clean_gif
+
+      comment_ext = <<0x21, 0xFE, 14, "SECRET_COMMENT", 0>>
+      xmp_ext = <<0x21, 0xFF, 11, "XMP DataXMP", 10, "SECRET_XMP", 0>>
+      netscape_ext = <<0x21, 0xFF, 11, "NETSCAPE2.0", 3, 1, 0, 0, 0>>
+
+      dirty_gif = prefix <> comment_ext <> xmp_ext <> netscape_ext <> <<0x3B>> <> "TRAILING"
+
+      assert {:ok, sanitized, meta} = ImageValidator.validate_and_sanitize(dirty_gif)
+      assert meta.content_type == "image/gif"
+      assert meta.byte_size == byte_size(sanitized)
+      refute sanitized =~ "SECRET_COMMENT"
+      refute sanitized =~ "SECRET_XMP"
+      refute sanitized =~ "TRAILING"
+      assert sanitized =~ "NETSCAPE2.0"
+      assert {:ok, _} = ExRatatui.Image.new(sanitized)
+
+      # Clean GIF is byte-for-byte identical
+      assert {:ok, ^clean_gif} = ImageSanitizer.strip_metadata("image/gif", clean_gif)
+    end
+
+    test "strips WebP EXIF/XMP/JUNK, updates VP8X flags, and unwraps empty VP8X" do
+      riff_chunk = fn fourcc, payload ->
+        pad = if rem(byte_size(payload), 2) == 1, do: <<0>>, else: <<>>
+        <<fourcc::4-binary, byte_size(payload)::32-little, payload::binary, pad::binary>>
+      end
+
+      <<"RIFF", _::32-little, "WEBP", vp8l_chunk::binary>> = decode_b64(@webp_vp8l_300x500_b64)
+
+      vp8x_with_exif_xmp =
+        riff_chunk.("VP8X", <<0x0C, 0::24-little, 299::24-little, 499::24-little>>)
+
+      exif_chunk = riff_chunk.("EXIF", build_tiff_exif(6))
+      xmp_chunk = riff_chunk.("XMP ", "SECRET_XMP_DATA")
+      junk_chunk = riff_chunk.("JUNK", "SECRET_JUNK")
+
+      body =
+        IO.iodata_to_binary([vp8x_with_exif_xmp, vp8l_chunk, exif_chunk, xmp_chunk, junk_chunk])
+
+      dirty_webp = <<"RIFF", 4 + byte_size(body)::32-little, "WEBP", body::binary>>
+
+      # With preserve_orientation: true -> keeps minimal 26-byte EXIF and VP8X EXIF flag only
+      assert {:ok, clean_o6, meta} = ImageValidator.validate_and_sanitize(dirty_webp)
+      assert meta.content_type == "image/webp"
+      refute clean_o6 =~ "Canon"
+      refute clean_o6 =~ "GPS_SECRET"
+      refute clean_o6 =~ "SECRET_XMP_DATA"
+      refute clean_o6 =~ "SECRET_JUNK"
+      assert clean_o6 =~ "EXIF"
+      assert <<"RIFF", _::32-little, "WEBP", "VP8X", 10::32-little, 0x08, _::binary>> = clean_o6
+      assert {:ok, _} = ExRatatui.Image.new(clean_o6)
+
+      # With preserve_orientation: false -> drops EXIF and unwraps VP8X to simple VP8L
+      assert {:ok, unwrapped, _} =
+               ImageValidator.validate_and_sanitize(dirty_webp, preserve_orientation: false)
+
+      refute unwrapped =~ "EXIF"
+      refute unwrapped =~ "VP8X"
+      assert <<"RIFF", _::32-little, "WEBP", "VP8L", _::binary>> = unwrapped
+      assert {:ok, _} = ExRatatui.Image.new(unwrapped)
+
+      # Existing fixture with EXIF metadata also sanitizes & decodes cleanly
+      existing_vp8x_exif = decode_b64(@webp_vp8x_exif_300x200_b64)
+
+      assert {:ok, sanitized_fixture, _} =
+               ImageValidator.validate_and_sanitize(existing_vp8x_exif)
+
+      assert {:ok, _} = ExRatatui.Image.new(sanitized_fixture)
+    end
+
+    test "enforces JPEG post-SOS marker limit, collapses 0xFF fill bytes, orders APP0 before APP1, and strips malformed APP2/APP14" do
+      <<0xFF, 0xD8, app0::binary-size(18), rest::binary>> = decode_b64(@jpeg_sof0_3x2_b64)
+      assert <<0xFF, 0xE0, 16::16-big, "JFIF", 0, _::binary>> = app0
+
+      # 1. APP0 precedes synthesized APP1 Exif
+      exif_o6 = <<"Exif", 0, 0, build_tiff_exif(6)::binary>>
+
+      ordered_dirty =
+        <<0xFF, 0xD8, app0::binary, jpeg_segment(0xE1, exif_o6)::binary, rest::binary>>
+
+      assert {:ok, ordered_clean, _} = ImageValidator.validate_and_sanitize(ordered_dirty)
+
+      assert <<0xFF, 0xD8, ^app0::binary-size(18), 0xFF, 0xE1, 34::16-big, "Exif", 0, 0,
+               _::binary>> = ordered_clean
+
+      # 2. Consecutive 0xFF fill bytes before a marker collapse cleanly
+      filled =
+        <<0xFF, 0xD8, 0xFF, 0xFF, 0xFF, 0xE0, binary_part(app0, 2, 16)::binary, rest::binary>>
+
+      assert {:ok, collapsed, _} = ImageValidator.validate_and_sanitize(filled)
+      assert <<0xFF, 0xD8, ^app0::binary-size(18), _::binary>> = collapsed
+      assert {:ok, _} = ExRatatui.Image.new(collapsed)
+
+      # 3. Oversized APP14 Adobe and invalid APP2 ICC_PROFILE are stripped
+      bad_icc = <<"ICC_PROFILE\0", 0, 0, "BAD">>
+      bad_adobe = <<"Adobe", 0::16-big, 0::16-big, 0::16-big, 0, "EXTRA">>
+
+      bad_apps =
+        <<0xFF, 0xD8, jpeg_segment(0xE2, bad_icc)::binary, jpeg_segment(0xEE, bad_adobe)::binary,
+          app0::binary, rest::binary>>
+
+      assert {:ok, stripped_apps, _} = ImageValidator.validate_and_sanitize(bad_apps)
+      refute stripped_apps =~ "ICC_PROFILE"
+      refute stripped_apps =~ "Adobe"
+
+      # 4. Post-SOS marker flood (>4096 markers) returns {:error, :invalid_image}
+      eoi_pos = byte_size(rest) - 2
+      before_eoi = binary_part(rest, 0, eoi_pos)
+      flood = :binary.copy(<<0xFF, 0xFE, 0x00, 0x02>>, 4100)
+      flooded_jpeg = <<0xFF, 0xD8, app0::binary, before_eoi::binary, flood::binary, 0xFF, 0xD9>>
+
+      assert {:error, :invalid_image} = ImageSanitizer.strip_metadata("image/jpeg", flooded_jpeg)
+    end
+
+    test "strips malformed GIF GCE and extra trailing NETSCAPE2.0 subblocks" do
+      clean_gif = decode_b64(@gif89a_9x4_b64)
+      prefix_len = byte_size(clean_gif) - 1
+      <<prefix::binary-size(^prefix_len), 0x3B>> = clean_gif
+
+      bad_gce = <<0x21, 0xF9, 5, 0, 0, 0, 0, 99, 0>>
+      smuggled_loop = <<0x21, 0xFF, 11, "NETSCAPE2.0", 3, 1, 2, 0, 8, "SMUGGLED", 0>>
+      dirty_gif = prefix <> bad_gce <> smuggled_loop <> <<0x3B>>
+
+      assert {:ok, sanitized} = ImageSanitizer.strip_metadata("image/gif", dirty_gif)
+      refute sanitized =~ "SMUGGLED"
+      refute sanitized =~ <<0x21, 0xF9, 5>>
+      assert sanitized =~ <<0x21, 0xFF, 11, "NETSCAPE2.0", 3, 1, 2, 0, 0>>
+    end
+
+    test "rejects and strips embedded metadata subchunks inside WebP ANMF" do
+      riff_chunk = fn fourcc, payload ->
+        pad = if rem(byte_size(payload), 2) == 1, do: <<0>>, else: <<>>
+        <<fourcc::4-binary, byte_size(payload)::32-little, payload::binary, pad::binary>>
+      end
+
+      <<"RIFF", _::32-little, "WEBP", vp8l_chunk::binary>> = decode_b64(@webp_vp8l_300x500_b64)
+      vp8x = riff_chunk.("VP8X", <<0x02, 0::24-little, 299::24-little, 499::24-little>>)
+      anim = riff_chunk.("ANIM", <<0::32-little, 0::16-little>>)
+
+      frame_hdr =
+        <<0::24-little, 0::24-little, 299::24-little, 499::24-little, 100::24-little, 0>>
+
+      clean_anmf = riff_chunk.("ANMF", frame_hdr <> vp8l_chunk)
+      clean_body = IO.iodata_to_binary([vp8x, anim, clean_anmf])
+      clean_webp = <<"RIFF", 4 + byte_size(clean_body)::32-little, "WEBP", clean_body::binary>>
+      assert {:ok, _} = ImageValidator.validate(clean_webp)
+      assert {:ok, ^clean_webp} = ImageSanitizer.strip_metadata("image/webp", clean_webp)
+
+      exif_sub = riff_chunk.("EXIF", build_tiff_exif(6))
+      xmp_sub = riff_chunk.("XMP ", "ANMF_SECRET_XMP")
+      dirty_anmf = riff_chunk.("ANMF", frame_hdr <> vp8l_chunk <> exif_sub <> xmp_sub)
+      dirty_body = IO.iodata_to_binary([vp8x, anim, dirty_anmf])
+      dirty_webp = <<"RIFF", 4 + byte_size(dirty_body)::32-little, "WEBP", dirty_body::binary>>
+
+      assert {:error, :invalid_image} = ImageValidator.validate(dirty_webp)
+      assert {:ok, stripped} = ImageSanitizer.strip_metadata("image/webp", dirty_webp)
+      refute stripped =~ "ANMF_SECRET_XMP"
+      refute stripped =~ "GPS_SECRET"
+      assert stripped == clean_webp
     end
   end
 end

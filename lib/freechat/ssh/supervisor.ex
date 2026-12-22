@@ -20,8 +20,10 @@ defmodule Freechat.SSH.Supervisor do
   def init(_opts) do
     ssh_cfg = Application.get_env(:freechat, :ssh, [])
 
+    max_image_decode_tasks = Keyword.get(ssh_cfg, :max_image_decode_tasks, 16)
+
     children =
-      [{Task.Supervisor, name: ImageTaskSupervisor}] ++
+      [{Task.Supervisor, name: ImageTaskSupervisor, max_children: max_image_decode_tasks}] ++
         if Keyword.get(ssh_cfg, :enabled, false) do
           [{Daemon, daemon_opts(ssh_cfg)}]
         else

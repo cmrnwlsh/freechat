@@ -13,6 +13,7 @@ defmodule Freechat.RateLimiter do
     web_login: {10, 60_000},
     web_login_ip: {30, 60_000},
     web_register: {5, 60_000},
+    web_password_update: {5, 60_000},
     ssh_auth: {10, 60_000},
     ssh_auth_ip: {20, 60_000},
     ssh_auth_global: {60, 60_000},
@@ -178,7 +179,11 @@ defmodule Freechat.RateLimiter do
   end
 
   defp rollback_key(key) do
-    :ets.update_counter(@table, key, {2, -1, 0, 0})
+    case :ets.update_counter(@table, key, {2, -1, 0, 0}) do
+      0 -> :ets.match_delete(@table, {key, 0, :_})
+      _ -> :ok
+    end
+
     :ok
   rescue
     ArgumentError -> :ok
