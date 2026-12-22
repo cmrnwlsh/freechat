@@ -68,6 +68,7 @@ defmodule FreechatWeb.ProfileSync do
     |> maybe_put_user_id(Map.get(assigns, :current_user))
     |> put_rooms_peer_ids(Map.get(assigns, :rooms) || [])
     |> put_member_user_ids(Map.get(assigns, :room_members) || [])
+    |> put_online_user_ids(Map.get(assigns, :online_users) || [])
     |> maybe_put_message_user_id(Map.get(assigns, :replying_to))
     |> maybe_put_message_user_id(Map.get(assigns, :editing_message))
   end
@@ -135,11 +136,28 @@ defmodule FreechatWeb.ProfileSync do
   end
 
   @doc """
+  Preserves private fields from `current` when a scrubbed public profile
+  payload (`hashed_password: nil`) arrives for the same user.
+  """
+  @spec preserve_own_private_fields(term(), term()) :: term()
+  def preserve_own_private_fields(%User{hashed_password: nil} = updated, %User{} = current) do
+    %{
+      updated
+      | hashed_password: current.hashed_password,
+        ssh_password_enabled: current.ssh_password_enabled,
+        ssh_bell_mode: current.ssh_bell_mode
+    }
+  end
+
+  def preserve_own_private_fields(updated, _current), do: updated
+
+  @doc """
   Applies a profile update for the current user unless stale, refreshing presence
   when connected and invoking `patch_fn.(socket, updated_user)`.
   """
   def handle_own_update(socket, updated_user, connected?, patch_fn) do
     current_user = socket.assigns.current_user
+    updated_user = preserve_own_private_fields(updated_user, current_user)
 
     cond do
       stale_user_update?(updated_user, current_user) or
@@ -227,16 +245,37 @@ defmodule FreechatWeb.ProfileSync do
   end
 
   @doc """
-  Updates `message.user` when it matches `updated_user` and is not stale.
+  Updates `message.user` and `message.reply_to.user` when matching `updated_user` and not stale.
   """
-  def patch_message_user(%{user: %User{id: id} = author} = message, updated_user)
-      when id == updated_user.id do
-    if stale_user_update?(updated_user, author),
-      do: message,
-      else: %{message | user: updated_user}
+  def patch_message_user(%Message{} = message, %User{} = updated_user) do
+    message
+    |> patch_direct_author(updated_user)
+    |> patch_reply_author(updated_user)
   end
 
   def patch_message_user(message, _updated_user), do: message
+
+  defp patch_direct_author(
+         %Message{user: %User{id: id} = author} = message,
+         %User{id: id} = updated
+       ) do
+    if stale_user_update?(updated, author), do: message, else: %{message | user: updated}
+  end
+
+  defp patch_direct_author(message, _updated), do: message
+
+  defp patch_reply_author(
+         %Message{reply_to: %Message{user: %User{id: id} = author} = reply} = message,
+         %User{id: id} = updated
+       ) do
+    if stale_user_update?(updated, author) do
+      message
+    else
+      %{message | reply_to: %{reply | user: updated}}
+    end
+  end
+
+  defp patch_reply_author(message, _updated), do: message
 
   defp newer_entry?({id_a, ts_a}, {id_b, ts_b}) do
     case DateTime.compare(ts_a, ts_b) do
@@ -258,6 +297,13 @@ defmodule FreechatWeb.ProfileSync do
   defp put_member_user_ids(set, members) do
     Enum.reduce(members, set, fn entry, acc ->
       maybe_put_user_id(acc, Map.get(entry, :user))
+    end)
+  end
+
+  defp put_online_user_ids(set, online_users) do
+    Enum.reduce(online_users, set, fn
+      %{user_id: id}, acc when is_binary(id) -> MapSet.put(acc, id)
+      _, acc -> acc
     end)
   end
 

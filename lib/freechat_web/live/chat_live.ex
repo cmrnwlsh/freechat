@@ -655,8 +655,7 @@ defmodule FreechatWeb.ChatLive do
 
     {:noreply,
      socket
-     |> ProfileSync.merge_rooms_and_members(rooms, socket.assigns.room_members)
-     |> assign_rooms_and_title(rooms)
+     |> assign_rooms_and_title(rooms, socket.assigns.room_members)
      |> assign(:discoverable_rooms, Chat.list_discoverable_public_rooms(scope))}
   end
 
@@ -935,8 +934,15 @@ defmodule FreechatWeb.ChatLive do
 
     if connected?(socket) and socket.assigns.tab_visible and
          entry_has_unread?(socket.assigns.active_entry) do
-      _ = Chat.mark_room_read(scope, socket.assigns.active_room_id)
-      refresh_sidebar_rooms(socket)
+      case Chat.mark_room_read(scope, socket.assigns.active_room_id) do
+        :ok ->
+          socket
+          |> assign(:unread_divider_message_id, nil)
+          |> refresh_sidebar_rooms()
+
+        {:error, _reason} ->
+          recover_inaccessible_room(socket, scope, socket.assigns.active_room_id)
+      end
     else
       socket
     end
@@ -1016,11 +1022,11 @@ defmodule FreechatWeb.ChatLive do
     |> assign(:confirming_delete_message_id, nil)
     |> assign(:lightbox_attachment, nil)
     |> assign(:unread_divider_message_id, unread_divider_id)
+    |> assign(:modal, nil)
     |> assign(:mobile_drawer, nil)
     |> assign(:typing_users, %{})
-    |> ProfileSync.merge_rooms_and_members(rooms, room_members)
+    |> assign_rooms_and_title(rooms, room_members)
     |> ProfileSync.merge_messages(messages)
-    |> assign_rooms_and_title(rooms)
     |> stream(:messages, messages, reset: true)
   end
 
@@ -1094,18 +1100,18 @@ defmodule FreechatWeb.ChatLive do
     end
   end
 
-  defp assign_rooms_and_title(socket, rooms) do
+  defp assign_rooms_and_title(socket, rooms, room_members \\ []) do
     active_room_id = socket.assigns.active_room_id
     active_entry = Enum.find(rooms, &(&1.id == active_room_id))
     active_room = active_entry && active_entry.room
     page_title = compute_page_title(active_entry, rooms)
 
     socket
-    |> ProfileSync.merge_rooms_and_members(rooms, [])
     |> assign(:rooms, rooms)
     |> assign(:active_entry, active_entry)
     |> assign(:active_room, active_room)
     |> assign(:page_title, page_title)
+    |> ProfileSync.merge_rooms_and_members(rooms, room_members)
   end
 
   defp compute_page_title(active_entry, rooms) do

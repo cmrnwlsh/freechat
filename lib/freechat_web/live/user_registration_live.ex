@@ -196,7 +196,7 @@ defmodule FreechatWeb.UserRegistrationLive do
       {:error, :invalid_invite} ->
         changeset =
           %User{}
-          |> Accounts.change_user_registration(user_params)
+          |> Accounts.change_user_registration(user_params, validate_unique: false)
           |> Map.put(:action, :validate)
 
         {:noreply,

@@ -560,29 +560,32 @@ defmodule Freechat.TUI.ImageCache do
     # Signal tasks directly instead of calling Task.Supervisor.terminate_child/2
     # so a slow Rustler NIF decode cannot head-of-line block the global supervisor.
     Enum.each(targets, fn {pid, _mref} -> Process.exit(pid, :shutdown) end)
-    Enum.each(targets, fn {pid, mref} -> await_task_down(pid, mref) end)
+    pending = Map.new(targets, fn {pid, mref} -> {mref, pid} end)
+
+    remaining = await_tasks_down(pending, deadline_ms())
+
+    if map_size(remaining) > 0 do
+      Enum.each(remaining, fn {_mref, pid} -> Process.exit(pid, :kill) end)
+      still_alive = await_tasks_down(remaining, deadline_ms())
+      Enum.each(still_alive, fn {mref, _pid} -> Process.demonitor(mref, [:flush]) end)
+    end
+
     :ok
   end
 
-  defp await_task_down(pid, mref) do
-    receive do
-      {:DOWN, ^mref, :process, ^pid, _reason} ->
-        :ok
-    after
-      @task_shutdown_timeout_ms ->
-        Process.exit(pid, :kill)
-        await_task_kill(pid, mref)
-    end
-  end
+  defp deadline_ms, do: System.monotonic_time(:millisecond) + @task_shutdown_timeout_ms
 
-  defp await_task_kill(pid, mref) do
+  defp await_tasks_down(pending, _deadline) when map_size(pending) == 0, do: pending
+
+  defp await_tasks_down(pending, deadline) do
+    remaining_ms = max(deadline - System.monotonic_time(:millisecond), 0)
+
     receive do
-      {:DOWN, ^mref, :process, ^pid, _reason} ->
-        :ok
+      {:DOWN, mref, :process, _pid, _reason} when is_map_key(pending, mref) ->
+        await_tasks_down(Map.delete(pending, mref), deadline)
     after
-      @task_shutdown_timeout_ms ->
-        Process.demonitor(mref, [:flush])
-        :ok
+      remaining_ms ->
+        pending
     end
   end
 

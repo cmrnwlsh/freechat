@@ -47,6 +47,7 @@ defmodule FreechatWeb.UserAuth do
     conn
     |> renew_session()
     |> delete_resp_cookie(@remember_me_cookie)
+    |> put_resp_header("clear-site-data", ~s("cache"))
     |> redirect(to: ~p"/login")
   end
 

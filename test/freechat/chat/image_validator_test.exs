@@ -903,5 +903,96 @@ defmodule Freechat.Chat.ImageValidatorTest do
 
       assert {:ok, _} = ExRatatui.Image.new(sanitized_fixture)
     end
+
+    test "enforces JPEG post-SOS marker limit, collapses 0xFF fill bytes, orders APP0 before APP1, and strips malformed APP2/APP14" do
+      <<0xFF, 0xD8, app0::binary-size(18), rest::binary>> = decode_b64(@jpeg_sof0_3x2_b64)
+      assert <<0xFF, 0xE0, 16::16-big, "JFIF", 0, _::binary>> = app0
+
+      # 1. APP0 precedes synthesized APP1 Exif
+      exif_o6 = <<"Exif", 0, 0, build_tiff_exif(6)::binary>>
+
+      ordered_dirty =
+        <<0xFF, 0xD8, app0::binary, jpeg_segment(0xE1, exif_o6)::binary, rest::binary>>
+
+      assert {:ok, ordered_clean, _} = ImageValidator.validate_and_sanitize(ordered_dirty)
+
+      assert <<0xFF, 0xD8, ^app0::binary-size(18), 0xFF, 0xE1, 34::16-big, "Exif", 0, 0,
+               _::binary>> = ordered_clean
+
+      # 2. Consecutive 0xFF fill bytes before a marker collapse cleanly
+      filled =
+        <<0xFF, 0xD8, 0xFF, 0xFF, 0xFF, 0xE0, binary_part(app0, 2, 16)::binary, rest::binary>>
+
+      assert {:ok, collapsed, _} = ImageValidator.validate_and_sanitize(filled)
+      assert <<0xFF, 0xD8, ^app0::binary-size(18), _::binary>> = collapsed
+      assert {:ok, _} = ExRatatui.Image.new(collapsed)
+
+      # 3. Oversized APP14 Adobe and invalid APP2 ICC_PROFILE are stripped
+      bad_icc = <<"ICC_PROFILE\0", 0, 0, "BAD">>
+      bad_adobe = <<"Adobe", 0::16-big, 0::16-big, 0::16-big, 0, "EXTRA">>
+
+      bad_apps =
+        <<0xFF, 0xD8, jpeg_segment(0xE2, bad_icc)::binary, jpeg_segment(0xEE, bad_adobe)::binary,
+          app0::binary, rest::binary>>
+
+      assert {:ok, stripped_apps, _} = ImageValidator.validate_and_sanitize(bad_apps)
+      refute stripped_apps =~ "ICC_PROFILE"
+      refute stripped_apps =~ "Adobe"
+
+      # 4. Post-SOS marker flood (>4096 markers) returns {:error, :invalid_image}
+      eoi_pos = byte_size(rest) - 2
+      before_eoi = binary_part(rest, 0, eoi_pos)
+      flood = :binary.copy(<<0xFF, 0xFE, 0x00, 0x02>>, 4100)
+      flooded_jpeg = <<0xFF, 0xD8, app0::binary, before_eoi::binary, flood::binary, 0xFF, 0xD9>>
+
+      assert {:error, :invalid_image} = ImageSanitizer.strip_metadata("image/jpeg", flooded_jpeg)
+    end
+
+    test "strips malformed GIF GCE and extra trailing NETSCAPE2.0 subblocks" do
+      clean_gif = decode_b64(@gif89a_9x4_b64)
+      prefix_len = byte_size(clean_gif) - 1
+      <<prefix::binary-size(^prefix_len), 0x3B>> = clean_gif
+
+      bad_gce = <<0x21, 0xF9, 5, 0, 0, 0, 0, 99, 0>>
+      smuggled_loop = <<0x21, 0xFF, 11, "NETSCAPE2.0", 3, 1, 2, 0, 8, "SMUGGLED", 0>>
+      dirty_gif = prefix <> bad_gce <> smuggled_loop <> <<0x3B>>
+
+      assert {:ok, sanitized} = ImageSanitizer.strip_metadata("image/gif", dirty_gif)
+      refute sanitized =~ "SMUGGLED"
+      refute sanitized =~ <<0x21, 0xF9, 5>>
+      assert sanitized =~ <<0x21, 0xFF, 11, "NETSCAPE2.0", 3, 1, 2, 0, 0>>
+    end
+
+    test "rejects and strips embedded metadata subchunks inside WebP ANMF" do
+      riff_chunk = fn fourcc, payload ->
+        pad = if rem(byte_size(payload), 2) == 1, do: <<0>>, else: <<>>
+        <<fourcc::4-binary, byte_size(payload)::32-little, payload::binary, pad::binary>>
+      end
+
+      <<"RIFF", _::32-little, "WEBP", vp8l_chunk::binary>> = decode_b64(@webp_vp8l_300x500_b64)
+      vp8x = riff_chunk.("VP8X", <<0x02, 0::24-little, 299::24-little, 499::24-little>>)
+      anim = riff_chunk.("ANIM", <<0::32-little, 0::16-little>>)
+
+      frame_hdr =
+        <<0::24-little, 0::24-little, 299::24-little, 499::24-little, 100::24-little, 0>>
+
+      clean_anmf = riff_chunk.("ANMF", frame_hdr <> vp8l_chunk)
+      clean_body = IO.iodata_to_binary([vp8x, anim, clean_anmf])
+      clean_webp = <<"RIFF", 4 + byte_size(clean_body)::32-little, "WEBP", clean_body::binary>>
+      assert {:ok, _} = ImageValidator.validate(clean_webp)
+      assert {:ok, ^clean_webp} = ImageSanitizer.strip_metadata("image/webp", clean_webp)
+
+      exif_sub = riff_chunk.("EXIF", build_tiff_exif(6))
+      xmp_sub = riff_chunk.("XMP ", "ANMF_SECRET_XMP")
+      dirty_anmf = riff_chunk.("ANMF", frame_hdr <> vp8l_chunk <> exif_sub <> xmp_sub)
+      dirty_body = IO.iodata_to_binary([vp8x, anim, dirty_anmf])
+      dirty_webp = <<"RIFF", 4 + byte_size(dirty_body)::32-little, "WEBP", dirty_body::binary>>
+
+      assert {:error, :invalid_image} = ImageValidator.validate(dirty_webp)
+      assert {:ok, stripped} = ImageSanitizer.strip_metadata("image/webp", dirty_webp)
+      refute stripped =~ "ANMF_SECRET_XMP"
+      refute stripped =~ "GPS_SECRET"
+      assert stripped == clean_webp
+    end
   end
 end

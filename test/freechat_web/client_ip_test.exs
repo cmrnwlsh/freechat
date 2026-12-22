@@ -41,13 +41,33 @@ defmodule FreechatWeb.ClientIPTest do
     refute get_session(session_conn(conn), "client_ip")
   end
 
-  test "fly-client-ip overrides remote_ip and is persisted in the session" do
+  test "fly-client-ip overrides remote_ip and is persisted in the session behind fly-proxy" do
     Application.put_env(:freechat, :trust_proxy_headers, true)
+    Application.put_env(:freechat, :fly_proxy, true)
 
     conn = [{"fly-client-ip", "203.0.113.9"}] |> conn_with() |> ClientIP.call([])
     assert conn.remote_ip == {203, 0, 113, 9}
     assert ClientIP.from_conn(conn) == "203.0.113.9"
     assert get_session(session_conn(conn), "client_ip") == "203.0.113.9"
+  end
+
+  test "fly-client-ip is ignored when fly_proxy is false" do
+    Application.put_env(:freechat, :trust_proxy_headers, true)
+    Application.put_env(:freechat, :fly_proxy, false)
+
+    conn =
+      [{"fly-client-ip", "198.51.100.42"}]
+      |> conn_with()
+      |> ClientIP.call([])
+
+    assert conn.remote_ip == {127, 0, 0, 1}
+
+    conn_with_xff =
+      [{"fly-client-ip", "198.51.100.42"}, {"x-forwarded-for", "203.0.113.9"}]
+      |> conn_with()
+      |> ClientIP.call([])
+
+    assert conn_with_xff.remote_ip == {203, 0, 113, 9}
   end
 
   test "malformed proxy IPs are ignored" do
@@ -83,6 +103,18 @@ defmodule FreechatWeb.ClientIPTest do
       |> ClientIP.call([])
 
     assert conn.remote_ip == {203, 0, 113, 9}
+  end
+
+  test "malformed trailing x-forwarded-for token does not fall back to earlier spoofed IP" do
+    Application.put_env(:freechat, :trust_proxy_headers, true)
+    Application.put_env(:freechat, :fly_proxy, false)
+
+    conn =
+      [{"x-forwarded-for", "6.6.6.6, not-an-ip"}]
+      |> conn_with()
+      |> ClientIP.call([])
+
+    assert conn.remote_ip == {127, 0, 0, 1}
   end
 
   test "proxy_ip_from_headers/1 handles missing headers" do

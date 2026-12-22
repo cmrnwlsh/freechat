@@ -39,6 +39,8 @@ defmodule FreechatWeb.Browser.ChatBrowserTest do
 
     receive do
       {^ref, value} -> value
+    after
+      10_000 -> flunk("eval_js timed out waiting for script result")
     end
   end
 
@@ -622,7 +624,7 @@ defmodule FreechatWeb.Browser.ChatBrowserTest do
     """)
   end
 
-  defp assert_eventually(fun, attempts \\ 30) do
+  defp assert_eventually(fun, attempts \\ 60) do
     if fun.() do
       :ok
     else

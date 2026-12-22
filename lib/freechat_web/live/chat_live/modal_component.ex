@@ -14,7 +14,10 @@ defmodule FreechatWeb.ChatLive.ModalComponent do
   @impl true
   def update(assigns, socket) do
     prev_modal = socket.assigns[:modal]
+    prev_room_id = room_id_of(socket.assigns[:active_room])
+    next_room_id = room_id_of(assigns[:active_room])
     modal_changed? = prev_modal != assigns.modal
+    room_changed? = prev_room_id != next_room_id
 
     socket =
       socket
@@ -22,12 +25,8 @@ defmodule FreechatWeb.ChatLive.ModalComponent do
       |> ensure_default_forms()
 
     socket =
-      if modal_changed? do
-        topic_val = (assigns.active_room && assigns.active_room.topic) || ""
-
-        socket
-        |> assign(:modal_error, nil)
-        |> assign(:topic_form, to_form(%{"topic" => topic_val}, as: "topic"))
+      if modal_changed? or room_changed? do
+        reset_modal_state(socket, assigns.active_room)
       else
         socket
       end
@@ -161,6 +160,22 @@ defmodule FreechatWeb.ChatLive.ModalComponent do
     |> assign_new(:topic_form, fn -> to_form(%{"topic" => ""}, as: "topic") end)
     |> assign_new(:search_form, fn -> to_form(%{"query" => ""}, as: "search") end)
   end
+
+  defp reset_modal_state(socket, active_room) do
+    topic_val = (active_room && active_room.topic) || ""
+
+    socket
+    |> assign(:modal_error, nil)
+    |> assign(:search_results, [])
+    |> assign(:channel_form, blank_channel_form())
+    |> assign(:dm_form, to_form(%{"username" => ""}, as: "dm"))
+    |> assign(:invite_form, to_form(%{"username" => ""}, as: "invite"))
+    |> assign(:topic_form, to_form(%{"topic" => topic_val}, as: "topic"))
+    |> assign(:search_form, to_form(%{"query" => ""}, as: "search"))
+  end
+
+  defp room_id_of(%Room{id: id}), do: id
+  defp room_id_of(_room), do: nil
 
   defp blank_channel_form do
     to_form(%{"name" => "", "topic" => "", "kind" => "public"}, as: "channel")
@@ -533,6 +548,7 @@ defmodule FreechatWeb.ChatLive.ModalComponent do
   defp modal_title(:invite, _), do: "Invite Member"
   defp modal_title(:edit_topic, _), do: "Edit Room Topic"
   defp modal_title(:search, _), do: "Search Messages"
+  defp modal_title(:members, %Room{kind: :dm}), do: "Direct Message Members"
   defp modal_title(:members, %{name: name}), do: "##{name} Members"
   defp modal_title(:members, _), do: "Room Members"
 

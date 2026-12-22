@@ -31,8 +31,11 @@ defmodule FreechatWeb.BrowserCase do
     {:ok, session} = Wallaby.start_session(metadata: metadata)
 
     on_exit(fn ->
-      Wallaby.end_session(session)
-      Sandbox.stop_owner(owner)
+      try do
+        Wallaby.end_session(session)
+      after
+        Sandbox.stop_owner(owner)
+      end
     end)
 
     {:ok, session: session}

@@ -7,9 +7,9 @@ defmodule FreechatWeb.ClientIP do
   `true` (enabled automatically on Fly.io or via `TRUST_PROXY_HEADERS`), so clients
   cannot spoof their address when the app is directly exposed.
 
-  When `config :freechat, :fly_proxy` is `true`, `x-forwarded-for` is parsed as
-  `<client_ip>, <fly_edge_ip>` and the second-to-last entry is used, which defeats
-  client-prepended spoofed addresses.
+  When `config :freechat, :fly_proxy` is `true`, `fly-client-ip` is honored and
+  `x-forwarded-for` is parsed as `<client_ip>, <fly_edge_ip>` using the
+  second-to-last entry, which defeats client-prepended spoofed addresses.
   """
 
   @behaviour Plug
@@ -67,9 +67,13 @@ defmodule FreechatWeb.ClientIP do
   @spec proxy_ip_from_headers([{String.t(), String.t()}] | nil) ::
           {:ok, :inet.ip_address()} | :error
   def proxy_ip_from_headers(headers) when is_list(headers) do
-    case header_ip(headers, "fly-client-ip") do
-      {:ok, ip} -> {:ok, ip}
-      :error -> forwarded_for_ip(headers)
+    if fly_proxy?() do
+      case header_ip(headers, "fly-client-ip") do
+        {:ok, ip} -> {:ok, ip}
+        :error -> forwarded_for_ip(headers)
+      end
+    else
+      forwarded_for_ip(headers)
     end
   end
 
@@ -83,23 +87,17 @@ defmodule FreechatWeb.ClientIP do
   end
 
   defp forwarded_for_ip(headers) do
-    ips =
+    tokens =
       headers
       |> Enum.filter(fn {name, _} -> name == "x-forwarded-for" end)
       |> Enum.flat_map(fn {_, value} -> String.split(value, ",") end)
-      |> Enum.flat_map(fn candidate ->
-        case parse_ip(candidate) do
-          {:ok, ip} -> [ip]
-          :error -> []
-        end
-      end)
 
-    pick_forwarded(ips, fly_proxy?())
+    pick_forwarded(tokens, fly_proxy?())
   end
 
   defp pick_forwarded([], _fly?), do: :error
-  defp pick_forwarded(ips, true) when length(ips) >= 2, do: {:ok, Enum.at(ips, -2)}
-  defp pick_forwarded(ips, _fly?), do: {:ok, List.last(ips)}
+  defp pick_forwarded(tokens, true) when length(tokens) >= 2, do: parse_ip(Enum.at(tokens, -2))
+  defp pick_forwarded(tokens, _fly?), do: parse_ip(List.last(tokens))
 
   defp from_session(%{"client_ip" => value}) when is_binary(value) do
     case parse_ip(value) do

@@ -2513,6 +2513,33 @@ defmodule Freechat.TUI.ChatAppTest do
       assert state.image_cache.in_flight_monitors == %{}
       :ok = ChatApp.terminate(:normal, state)
     end
+
+    test "scrubbed dual-topic public_user broadcast preserves bell_mode and private fields" do
+      Chat.ensure_default_rooms!()
+      alice = create_user!("tui_dual_topic_alice")
+      alice_scope = Scope.for_user(alice)
+      {:ok, alice} = Accounts.update_ssh_bell_mode(alice_scope, :all)
+      orig_hash = alice.hashed_password
+      assert is_binary(orig_hash)
+
+      {:ok, state} = ChatApp.mount(ssh_user: alice.username)
+      assert state.bell_mode == :all
+
+      scrubbed = %{
+        alice
+        | display_name: "Alice Public",
+          hashed_password: nil,
+          ssh_password_enabled: false,
+          ssh_bell_mode: :off
+      }
+
+      {:noreply, updated} = ChatApp.handle_info({:user_profile_updated, scrubbed}, state)
+      assert updated.user.display_name == "Alice Public"
+      assert updated.user.hashed_password == orig_hash
+      assert updated.user.ssh_password_enabled == alice.ssh_password_enabled
+      assert updated.user.ssh_bell_mode == :all
+      assert updated.bell_mode == :all
+    end
   end
 
   defp find_screen_row(screen, needle) do

@@ -11,6 +11,7 @@ defmodule FreechatWeb.ChatLiveTest do
   alias Freechat.Chat.Message
   alias Freechat.Chat.RoomMembership
   alias Freechat.Repo
+  alias FreechatWeb.ChatLive.Uploads
   alias FreechatWeb.Presence
 
   @png_3x2_b64 "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGP8zwAFTDAGAwATKQED8NgHhAAAAABJRU5ErkJggg=="
@@ -3184,6 +3185,102 @@ defmodule FreechatWeb.ChatLiveTest do
 
       query_count = drain_sidebar_query_count(0)
       assert query_count == 1
+    end
+
+    test "scrubbed dual-topic public_user broadcast preserves own private fields", %{conn: conn} do
+      Chat.ensure_default_rooms!()
+      alice = create_user!("dual_topic_alice")
+      alice_scope = Scope.for_user(alice)
+      {:ok, alice} = Accounts.update_ssh_bell_mode(alice_scope, :all)
+      orig_hash = alice.hashed_password
+      assert is_binary(orig_hash)
+
+      {:ok, lv, _html} = conn |> log_in_user(alice) |> live(~p"/")
+
+      # Deliver scrubbed public_user matching the same updated_at as current_user
+      scrubbed = %{
+        alice
+        | hashed_password: nil,
+          ssh_password_enabled: false,
+          ssh_bell_mode: :off
+      }
+
+      send(lv.pid, {:user_profile_updated, scrubbed})
+      _ = render(lv)
+
+      assigns = :sys.get_state(lv.pid).socket.assigns
+      assert assigns.current_user.hashed_password == orig_hash
+      assert assigns.current_user.ssh_password_enabled == alice.ssh_password_enabled
+      assert assigns.current_user.ssh_bell_mode == :all
+      assert assigns.current_scope.user.hashed_password == orig_hash
+      assert assigns.current_scope.user.ssh_bell_mode == :all
+    end
+
+    test "room patch closes open modal, resets topic form, and formats DM members title", %{
+      conn: conn
+    } do
+      [general, random] = Chat.ensure_default_rooms!()
+      alice = create_user!("modal_patch_alice")
+      bob = create_user!("modal_patch_bob")
+      alice_scope = Scope.for_user(alice)
+
+      {:ok, _} = Chat.update_room_topic(alice_scope, general.id, "General Topic")
+      {:ok, _} = Chat.update_room_topic(alice_scope, random.id, "Random Topic")
+      {:ok, dm} = Chat.get_or_create_dm(alice_scope, bob.username)
+
+      {:ok, lv, _html} = conn |> log_in_user(alice) |> live(~p"/rooms/#{general.id}")
+
+      lv |> element("#edit-topic-btn") |> render_click()
+      assert has_element?(lv, "#chat-modal input[name='topic[topic]'][value='General Topic']")
+
+      lv |> element("#sidebar-room-#{random.id} a") |> render_click()
+      refute has_element?(lv, "#chat-modal")
+
+      lv |> element("#edit-topic-btn") |> render_click()
+      assert has_element?(lv, "#chat-modal input[name='topic[topic]'][value='Random Topic']")
+
+      lv |> element("#sidebar-room-#{dm.id} a") |> render_click()
+      refute has_element?(lv, "#chat-modal")
+
+      lv |> element("#open-members-btn") |> render_click()
+      assert has_element?(lv, "#chat-modal", "Direct Message Members")
+      refute has_element?(lv, "#chat-modal", "#dm Members")
+    end
+
+    test "dead upload channel entry error does not block plain-text send", %{conn: conn} do
+      [general | _] = Chat.ensure_default_rooms!()
+      alice = create_user!("dead_upload_alice")
+
+      {:ok, lv, _html} = conn |> log_in_user(alice) |> live(~p"/rooms/#{general.id}")
+      socket = :sys.get_state(lv.pid).socket
+
+      dead_pid = spawn(fn -> :ok end)
+      ref = Process.monitor(dead_pid)
+      assert_receive {:DOWN, ^ref, :process, ^dead_pid, :normal}
+
+      dead_entry = %{
+        ref: "dead-entry-ref",
+        uuid: "dead-entry-uuid",
+        cancelled?: false,
+        done?: false
+      }
+
+      upload = %{
+        socket.assigns.uploads.images
+        | entries: [dead_entry],
+          errors: [{"dead-entry-ref", :too_large}],
+          entry_refs_to_pids: %{"dead-entry-ref" => dead_pid}
+      }
+
+      patched_socket = %{
+        socket
+        | assigns: %{socket.assigns | uploads: %{socket.assigns.uploads | images: upload}}
+      }
+
+      assert {:sent, _next_socket, message} =
+               Uploads.handle_send_submit(patched_socket, general.id, "plain text succeeds")
+
+      assert message.body == "plain text succeeds"
     end
   end
 

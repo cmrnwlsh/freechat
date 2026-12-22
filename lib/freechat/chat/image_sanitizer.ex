@@ -35,7 +35,8 @@ defmodule Freechat.Chat.ImageSanitizer do
   ]
   @jpeg_standalone_markers [0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7]
 
-  @webp_kept_chunks ["VP8 ", "VP8L", "ALPH", "ANIM", "ANMF", "ICCP"]
+  @webp_kept_chunks ["VP8 ", "VP8L", "ALPH", "ANIM", "ICCP"]
+  @webp_anmf_allowed_subchunks ["ALPH", "VP8 ", "VP8L"]
   @webp_xmp_flag 0x04
   @webp_exif_flag 0x08
 
@@ -218,7 +219,7 @@ defmodule Freechat.Chat.ImageSanitizer do
   # --- JPEG ---
 
   defp strip_jpeg(<<0xFF, 0xD8, rest::binary>> = original, preserve_orientation) do
-    case walk_jpeg_markers(rest, preserve_orientation, {[], nil, false}) do
+    case walk_jpeg_markers(rest, preserve_orientation, {[], nil, false, 0}) do
       {:ok, _segments, _orientation, false} ->
         {:ok, original}
 
@@ -232,66 +233,91 @@ defmodule Freechat.Chat.ImageSanitizer do
 
   defp strip_jpeg(_bytes, _preserve_orientation), do: {:error, :invalid_image}
 
+  defp assemble_jpeg([<<0xFF, 0xE0, _::binary>> = app0 | rest], orientation)
+       when orientation in 2..8 do
+    IO.iodata_to_binary([<<0xFF, 0xD8>>, app0, build_jpeg_exif_app1(orientation) | rest])
+  end
+
   defp assemble_jpeg(segments, orientation) when orientation in 2..8 do
-    tiff = minimal_orientation_tiff(orientation)
-    payload = <<"Exif", 0, 0, tiff::binary>>
-    app1 = <<0xFF, 0xE1, byte_size(payload) + 2::16-big, payload::binary>>
-    IO.iodata_to_binary([<<0xFF, 0xD8>>, app1 | segments])
+    IO.iodata_to_binary([<<0xFF, 0xD8>>, build_jpeg_exif_app1(orientation) | segments])
   end
 
   defp assemble_jpeg(segments, _orientation) do
     IO.iodata_to_binary([<<0xFF, 0xD8>> | segments])
   end
 
+  defp build_jpeg_exif_app1(orientation) when orientation in 2..8 do
+    tiff = minimal_orientation_tiff(orientation)
+    payload = <<"Exif", 0, 0, tiff::binary>>
+    <<0xFF, 0xE1, byte_size(payload) + 2::16-big, payload::binary>>
+  end
+
+  defp walk_jpeg_markers(_rest, _preserve_orientation, {_acc, _orient, _mod?, count})
+       when count >= @max_container_blocks,
+       do: {:error, :invalid_image}
+
   defp walk_jpeg_markers(<<0xFF, rest::binary>>, preserve_orientation, state) do
-    walk_jpeg_after_ff(rest, <<0xFF>>, preserve_orientation, state)
+    walk_jpeg_after_ff(rest, preserve_orientation, state)
   end
 
   defp walk_jpeg_markers(_rest, _preserve_orientation, _state), do: {:error, :invalid_image}
 
-  defp walk_jpeg_after_ff(<<0xFF, rest::binary>>, prefix, preserve_orientation, state) do
-    walk_jpeg_after_ff(rest, <<prefix::binary, 0xFF>>, preserve_orientation, state)
+  defp walk_jpeg_after_ff(_rest, _preserve_orientation, {_acc, _orient, _mod?, count})
+       when count >= @max_container_blocks,
+       do: {:error, :invalid_image}
+
+  defp walk_jpeg_after_ff(
+         <<0xFF, rest::binary>>,
+         preserve_orientation,
+         {acc, orient, _mod?, count}
+       ) do
+    walk_jpeg_after_ff(rest, preserve_orientation, {acc, orient, true, count})
   end
 
-  defp walk_jpeg_after_ff(<<0xD9, tail::binary>>, prefix, _preserve, {acc, orient, mod?}) do
-    {:ok, Enum.reverse([<<prefix::binary, 0xD9>> | acc]), orient, mod? or tail != <<>>}
+  defp walk_jpeg_after_ff(<<0xD9, tail::binary>>, _preserve, {acc, orient, mod?, _count}) do
+    {:ok, Enum.reverse([<<0xFF, 0xD9>> | acc]), orient, mod? or tail != <<>>}
   end
 
   defp walk_jpeg_after_ff(
          <<0xDA, length::16-big, rest::binary>>,
-         prefix,
          preserve,
-         {acc, orient, mod?}
+         {acc, orient, mod?, count}
        )
        when length >= 2 and byte_size(rest) >= length - 2 do
     header_len = length - 2
     header = binary_part(rest, 0, header_len)
     scan_rest = binary_part(rest, header_len, byte_size(rest) - header_len)
-    segment = <<prefix::binary, 0xDA, length::16-big, header::binary>>
-    walk_jpeg_scan(scan_rest, preserve, {[segment | acc], orient, mod?})
+    segment = <<0xFF, 0xDA, length::16-big, header::binary>>
+    walk_jpeg_scan(scan_rest, preserve, {[segment | acc], orient, mod?, count + 1})
   end
 
-  defp walk_jpeg_after_ff(<<0xDA, _rest::binary>>, _prefix, _preserve, _state) do
+  defp walk_jpeg_after_ff(<<0xDA, _rest::binary>>, _preserve, _state) do
     {:error, :invalid_image}
   end
 
-  defp walk_jpeg_after_ff(<<marker, rest::binary>>, prefix, preserve, {acc, orient, mod?})
+  defp walk_jpeg_after_ff(<<marker, rest::binary>>, preserve, {acc, orient, mod?, count})
        when marker in @jpeg_standalone_markers do
-    walk_jpeg_markers(rest, preserve, {[<<prefix::binary, marker>> | acc], orient, mod?})
+    walk_jpeg_markers(rest, preserve, {[<<0xFF, marker>> | acc], orient, mod?, count + 1})
   end
 
-  defp walk_jpeg_after_ff(<<marker, length::16-big, rest::binary>>, prefix, preserve, state)
+  defp walk_jpeg_after_ff(
+         <<marker, length::16-big, rest::binary>>,
+         preserve,
+         {acc, orient, mod?, count}
+       )
        when length >= 2 and byte_size(rest) >= length - 2 do
     payload_len = length - 2
     payload = binary_part(rest, 0, payload_len)
     tail = binary_part(rest, payload_len, byte_size(rest) - payload_len)
-    raw = <<prefix::binary, marker, length::16-big, payload::binary>>
+    raw = <<0xFF, marker, length::16-big, payload::binary>>
 
-    next_state = handle_jpeg_segment(marker, payload, raw, preserve, state)
-    walk_jpeg_markers(tail, preserve, next_state)
+    {next_acc, next_orient, next_mod?} =
+      handle_jpeg_segment(marker, payload, raw, preserve, {acc, orient, mod?})
+
+    walk_jpeg_markers(tail, preserve, {next_acc, next_orient, next_mod?, count + 1})
   end
 
-  defp walk_jpeg_after_ff(_rest, _prefix, _preserve, _state), do: {:error, :invalid_image}
+  defp walk_jpeg_after_ff(_rest, _preserve, _state), do: {:error, :invalid_image}
 
   defp handle_jpeg_segment(0xE0, payload, raw, _preserve, {acc, orient, mod?}) do
     case sanitize_app0_jfif(payload, raw) do
@@ -307,15 +333,16 @@ defmodule Freechat.Chat.ImageSanitizer do
 
   defp handle_jpeg_segment(
          0xE2,
-         <<"ICC_PROFILE", 0, _::binary>>,
+         <<"ICC_PROFILE", 0, seq::8, total::8, profile_data::binary>>,
          raw,
          _preserve,
          {acc, orient, mod?}
-       ) do
+       )
+       when seq >= 1 and total >= seq and byte_size(profile_data) > 0 do
     {[raw | acc], orient, mod?}
   end
 
-  defp handle_jpeg_segment(0xEE, <<"Adobe", _::binary>>, raw, _preserve, {acc, orient, mod?}) do
+  defp handle_jpeg_segment(0xEE, <<"Adobe", _::7-binary>>, raw, _preserve, {acc, orient, mod?}) do
     {[raw | acc], orient, mod?}
   end
 
@@ -346,7 +373,7 @@ defmodule Freechat.Chat.ImageSanitizer do
 
   defp sanitize_app0_jfif(_payload, _raw), do: :strip
 
-  defp walk_jpeg_scan(rest, preserve, {acc, orient, mod?}) do
+  defp walk_jpeg_scan(rest, preserve, {acc, orient, mod?, count}) do
     case :binary.match(rest, <<0xFF>>) do
       :nomatch ->
         {:error, :invalid_image}
@@ -355,32 +382,32 @@ defmodule Freechat.Chat.ImageSanitizer do
         chunk = binary_part(rest, 0, pos)
         after_ff = binary_part(rest, pos + 1, byte_size(rest) - pos - 1)
         next_acc = if pos > 0, do: [chunk | acc], else: acc
-        handle_scan_ff(after_ff, <<0xFF>>, preserve, {next_acc, orient, mod?})
+        handle_scan_ff(after_ff, preserve, {next_acc, orient, mod?, count})
     end
   end
 
-  defp handle_scan_ff(<<0xFF, rest::binary>>, prefix, preserve, state) do
-    handle_scan_ff(rest, <<prefix::binary, 0xFF>>, preserve, state)
+  defp handle_scan_ff(<<0xFF, rest::binary>>, preserve, {acc, orient, _mod?, count}) do
+    handle_scan_ff(rest, preserve, {acc, orient, true, count})
   end
 
-  defp handle_scan_ff(<<0x00, rest::binary>>, prefix, preserve, {acc, orient, mod?}) do
-    walk_jpeg_scan(rest, preserve, {[<<prefix::binary, 0x00>> | acc], orient, mod?})
+  defp handle_scan_ff(<<0x00, rest::binary>>, preserve, {acc, orient, mod?, count}) do
+    walk_jpeg_scan(rest, preserve, {[<<0xFF, 0x00>> | acc], orient, mod?, count})
   end
 
-  defp handle_scan_ff(<<marker, rest::binary>>, prefix, preserve, {acc, orient, mod?})
+  defp handle_scan_ff(<<marker, rest::binary>>, preserve, {acc, orient, mod?, count})
        when marker in 0xD0..0xD7 do
-    walk_jpeg_scan(rest, preserve, {[<<prefix::binary, marker>> | acc], orient, mod?})
+    walk_jpeg_scan(rest, preserve, {[<<0xFF, marker>> | acc], orient, mod?, count})
   end
 
-  defp handle_scan_ff(<<0xD9, tail::binary>>, prefix, _preserve, {acc, orient, mod?}) do
-    {:ok, Enum.reverse([<<prefix::binary, 0xD9>> | acc]), orient, mod? or tail != <<>>}
+  defp handle_scan_ff(<<0xD9, tail::binary>>, _preserve, {acc, orient, mod?, _count}) do
+    {:ok, Enum.reverse([<<0xFF, 0xD9>> | acc]), orient, mod? or tail != <<>>}
   end
 
-  defp handle_scan_ff(<<_marker, _::binary>> = after_ff, prefix, preserve, state) do
-    walk_jpeg_after_ff(after_ff, prefix, preserve, state)
+  defp handle_scan_ff(<<_marker, _::binary>> = after_ff, preserve, state) do
+    walk_jpeg_after_ff(after_ff, preserve, state)
   end
 
-  defp handle_scan_ff(<<>>, _prefix, _preserve, _state), do: {:error, :invalid_image}
+  defp handle_scan_ff(<<>>, _preserve, _state), do: {:error, :invalid_image}
 
   # --- GIF ---
 
@@ -433,29 +460,47 @@ defmodule Freechat.Chat.ImageSanitizer do
     end
   end
 
-  defp walk_gif_blocks(<<0x21, 0xF9, rest::binary>> = all, {acc, mod?, count}) do
+  defp walk_gif_blocks(
+         <<0x21, 0xF9, 4, _gce_data::4-binary, 0, tail::binary>> = all,
+         {acc, mod?, count}
+       ) do
+    walk_gif_blocks(tail, {[binary_part(all, 0, 8) | acc], mod?, count + 1})
+  end
+
+  defp walk_gif_blocks(<<0x21, 0xF9, rest::binary>>, {acc, _mod?, count}) do
     case skip_gif_subblocks(rest) do
+      {:ok, tail} -> walk_gif_blocks(tail, {acc, true, count + 1})
+      :error -> {:error, :invalid_image}
+    end
+  end
+
+  defp walk_gif_blocks(
+         <<0x21, 0xFF, 11, app::11-binary, 3, 1, _loop::16-little, 0, tail::binary>> = all,
+         {acc, mod?, count}
+       )
+       when app in ["NETSCAPE2.0", "ANIMEXTS1.0"] do
+    walk_gif_blocks(tail, {[binary_part(all, 0, 19) | acc], mod?, count + 1})
+  end
+
+  defp walk_gif_blocks(
+         <<0x21, 0xFF, 11, app::11-binary, 3, 1, loop::16-little, extra::binary>>,
+         {acc, _mod?, count}
+       )
+       when app in ["NETSCAPE2.0", "ANIMEXTS1.0"] do
+    case skip_gif_subblocks(extra) do
       {:ok, tail} ->
-        raw = binary_part(all, 0, byte_size(all) - byte_size(tail))
-        walk_gif_blocks(tail, {[raw | acc], mod?, count + 1})
+        canonical = <<0x21, 0xFF, 11, app::binary, 3, 1, loop::16-little, 0>>
+        walk_gif_blocks(tail, {[canonical | acc], true, count + 1})
 
       :error ->
         {:error, :invalid_image}
     end
   end
 
-  defp walk_gif_blocks(<<0x21, 0xFF, rest::binary>> = all, {acc, mod?, count}) do
+  defp walk_gif_blocks(<<0x21, 0xFF, rest::binary>>, {acc, _mod?, count}) do
     case skip_gif_subblocks(rest) do
-      {:ok, tail} ->
-        if allowed_gif_app_ext?(rest) do
-          raw = binary_part(all, 0, byte_size(all) - byte_size(tail))
-          walk_gif_blocks(tail, {[raw | acc], mod?, count + 1})
-        else
-          walk_gif_blocks(tail, {acc, true, count + 1})
-        end
-
-      :error ->
-        {:error, :invalid_image}
+      {:ok, tail} -> walk_gif_blocks(tail, {acc, true, count + 1})
+      :error -> {:error, :invalid_image}
     end
   end
 
@@ -467,10 +512,6 @@ defmodule Freechat.Chat.ImageSanitizer do
   end
 
   defp walk_gif_blocks(_rest, _state), do: {:error, :invalid_image}
-
-  defp allowed_gif_app_ext?(<<11, "NETSCAPE2.0", _::binary>>), do: true
-  defp allowed_gif_app_ext?(<<11, "ANIMEXTS1.0", _::binary>>), do: true
-  defp allowed_gif_app_ext?(_rest), do: false
 
   defp skip_gif_subblocks(<<0, tail::binary>>), do: {:ok, tail}
 
@@ -509,9 +550,9 @@ defmodule Freechat.Chat.ImageSanitizer do
   end
 
   defp walk_webp_chunks(<<fourcc::4-binary, size::32-little, rest::binary>>, preserve, state) do
-    with {:ok, payload, tail} <- extract_riff_chunk(rest, size) do
-      next_state = handle_webp_chunk(fourcc, size, payload, preserve, state)
-      walk_webp_chunks(tail, preserve, %{next_state | count: state.count + 1})
+    with {:ok, payload, tail} <- extract_riff_chunk(rest, size),
+         {:ok, next_state} <- handle_webp_chunk(fourcc, size, payload, preserve, state) do
+      walk_webp_chunks(tail, preserve, next_state)
     end
   end
 
@@ -531,21 +572,72 @@ defmodule Freechat.Chat.ImageSanitizer do
   end
 
   defp handle_webp_chunk("VP8X", 10, payload, _preserve, %{vp8x: nil} = state) do
-    %{state | vp8x: payload}
+    {:ok, %{state | vp8x: payload, count: state.count + 1}}
   end
 
   defp handle_webp_chunk("EXIF", _size, payload, true, %{orient: nil} = state) do
-    %{state | orient: extract_exif_orientation(payload), modified?: true}
+    {:ok,
+     %{state | orient: extract_exif_orientation(payload), modified?: true, count: state.count + 1}}
+  end
+
+  defp handle_webp_chunk("ANMF", size, payload, _preserve, state) when size >= 16 do
+    <<header::16-binary, subchunks::binary>> = payload
+
+    with {:ok, kept_subs, sub_mod?, next_count} <-
+           walk_webp_anmf_subchunks(subchunks, {[], false, state.count + 1}) do
+      next_payload =
+        if sub_mod? do
+          IO.iodata_to_binary([header | Enum.map(kept_subs, &encode_riff_chunk/1)])
+        else
+          payload
+        end
+
+      {:ok,
+       %{
+         state
+         | chunks: [{"ANMF", next_payload} | state.chunks],
+           modified?: state.modified? or sub_mod?,
+           count: next_count
+       }}
+    end
+  end
+
+  defp handle_webp_chunk("ANMF", _size, _payload, _preserve, _state) do
+    {:error, :invalid_image}
   end
 
   defp handle_webp_chunk(fourcc, _size, payload, _preserve, state)
        when fourcc in @webp_kept_chunks do
-    %{state | chunks: [{fourcc, payload} | state.chunks]}
+    {:ok, %{state | chunks: [{fourcc, payload} | state.chunks], count: state.count + 1}}
   end
 
   defp handle_webp_chunk(_fourcc, _size, _payload, _preserve, state) do
-    %{state | modified?: true}
+    {:ok, %{state | modified?: true, count: state.count + 1}}
   end
+
+  defp walk_webp_anmf_subchunks(<<>>, {acc, mod?, count}) do
+    {:ok, Enum.reverse(acc), mod?, count}
+  end
+
+  defp walk_webp_anmf_subchunks(_rest, {_acc, _mod?, count})
+       when count >= @max_container_blocks do
+    {:error, :invalid_image}
+  end
+
+  defp walk_webp_anmf_subchunks(
+         <<fourcc::4-binary, size::32-little, rest::binary>>,
+         {acc, mod?, count}
+       ) do
+    with {:ok, sub_payload, tail} <- extract_riff_chunk(rest, size) do
+      if fourcc in @webp_anmf_allowed_subchunks do
+        walk_webp_anmf_subchunks(tail, {[{fourcc, sub_payload} | acc], mod?, count + 1})
+      else
+        walk_webp_anmf_subchunks(tail, {acc, true, count + 1})
+      end
+    end
+  end
+
+  defp walk_webp_anmf_subchunks(_trailing, _state), do: {:error, :invalid_image}
 
   defp finalize_webp(original, riff_size, %{vp8x: vp8x, chunks: rev_chunks} = state) do
     chunks = Enum.reverse(rev_chunks)

@@ -111,5 +111,19 @@ defmodule FreechatWeb.UserAuthLiveTest do
 
     assert ok_html =~ "phx-trigger-action"
     assert %Accounts.User{username: "inviteduser"} = Accounts.get_user_by_username("inviteduser")
+
+    # 3. Submitting an existing username with an invalid invite code does not leak uniqueness
+    {:ok, enum_lv, _html} = live(build_conn(), ~p"/register")
+
+    enum_html =
+      enum_lv
+      |> form("#registration_form",
+        user: %{username: "inviteduser", password: "supersecretpassword"},
+        invite_code: "wrong-code"
+      )
+      |> render_submit()
+
+    assert enum_html =~ "Invalid invite code."
+    refute enum_html =~ "has already been taken"
   end
 end

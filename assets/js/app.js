@@ -484,10 +484,6 @@ const Hooks = {
       this.mentionIndex = 0
       this.mentionOpen = false
       this.dismissedStart = null
-      this.pointerEventName =
-        typeof window !== "undefined" && typeof window.PointerEvent !== "undefined"
-          ? "pointerdown"
-          : "mousedown"
 
       this.syncCandidates()
 

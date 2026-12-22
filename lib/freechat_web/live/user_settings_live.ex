@@ -563,6 +563,8 @@ defmodule FreechatWeb.UserSettingsLive do
         {:user_profile_updated, %User{id: user_id} = updated_user},
         %{assigns: %{current_user: %{id: user_id} = current_user}} = socket
       ) do
+    updated_user = ProfileSync.preserve_own_private_fields(updated_user, current_user)
+
     if ProfileSync.stale_user_update?(updated_user, current_user) do
       {:noreply, socket}
     else

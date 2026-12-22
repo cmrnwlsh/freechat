@@ -527,6 +527,19 @@ defmodule Freechat.Chat.ImageValidator do
     do: {:error, :invalid_image}
 
   defp validate_webp_chunk(
+         "ALPH",
+         _chunk_size,
+         _payload,
+         _limits,
+         1,
+         {frames, total_px, count}
+       ),
+       do: {:ok, {frames, total_px, count + 1}}
+
+  defp validate_webp_chunk(_fourcc, _chunk_size, _payload, _limits, 1, _state),
+    do: {:error, :invalid_image}
+
+  defp validate_webp_chunk(
          _fourcc,
          _chunk_size,
          _payload,

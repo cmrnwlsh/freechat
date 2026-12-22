@@ -601,5 +601,49 @@ defmodule Freechat.TUI.ImageCacheTest do
       _ = ImageCache.cancel_in_flight(other_caller_cache)
       send(caller_pid, :stop)
     end
+
+    test "reset/1 shuts down multiple exit-trapping tasks within a single shared deadline" do
+      test_pid = self()
+
+      spawn_stubborn = fn fun ->
+        pid =
+          spawn(fn ->
+            Process.flag(:trap_exit, true)
+            fun.()
+          end)
+
+        {:ok, pid}
+      end
+
+      stubborn_fetch = fn _scope, id ->
+        send(test_pid, {:stubborn_started, id, self()})
+
+        receive do
+          :never -> {:ok, <<>>}
+        end
+      end
+
+      cache =
+        Enum.reduce(1..4, ImageCache.new(max_entries: 4), fn i, acc ->
+          ImageCache.request(acc, "stubborn-#{i}", :scope,
+            fetch_fn: stubborn_fetch,
+            task_starter: spawn_stubborn
+          )
+        end)
+
+      pids =
+        for i <- 1..4 do
+          id = "stubborn-#{i}"
+          assert_receive {:stubborn_started, ^id, pid}, 2_000
+          pid
+        end
+
+      started_ms = System.monotonic_time(:millisecond)
+      _ = ImageCache.reset(cache)
+      elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+
+      assert elapsed_ms < 1_500
+      assert Enum.all?(pids, &(not Process.alive?(&1)))
+    end
   end
 end

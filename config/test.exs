@@ -49,16 +49,29 @@ termux_android16? =
   File.exists?("/apex/com.android.tethering/lib64") and
     File.exists?("/data/data/com.termux/files/usr/bin/chromedriver")
 
+non_empty_env = fn name ->
+  case System.get_env(name) do
+    nil ->
+      nil
+
+    value ->
+      case String.trim(value) do
+        "" -> nil
+        trimmed -> trimmed
+      end
+  end
+end
+
 chromedriver_path =
   cond do
-    path = System.get_env("CHROMEDRIVER_PATH") -> path
+    path = non_empty_env.("CHROMEDRIVER_PATH") -> path
     termux_android16? -> Path.expand("../scripts/termux-chromedriver.sh", __DIR__)
     true -> System.find_executable("chromedriver")
   end
 
 chrome_binary =
   cond do
-    path = System.get_env("CHROME_BINARY") ->
+    path = non_empty_env.("CHROME_BINARY") ->
       path
 
     termux_android16? and File.exists?("/data/data/com.termux/files/usr/bin/chromium-browser") ->

@@ -762,6 +762,8 @@ defmodule Freechat.TUI.ChatApp do
   end
 
   defp apply_user_profile_update(state, %User{} = updated) do
+    updated = preserve_own_private_fields(updated, state.user)
+
     cond do
       stale_profile_update?(updated, state) ->
         state
@@ -773,6 +775,20 @@ defmodule Freechat.TUI.ChatApp do
         do_apply_user_profile_update(state, updated)
     end
   end
+
+  defp preserve_own_private_fields(
+         %User{id: id, hashed_password: nil} = updated,
+         %User{id: id} = current
+       ) do
+    %{
+      updated
+      | hashed_password: current.hashed_password,
+        ssh_password_enabled: current.ssh_password_enabled,
+        ssh_bell_mode: current.ssh_bell_mode
+    }
+  end
+
+  defp preserve_own_private_fields(updated, _current), do: updated
 
   defp do_apply_user_profile_update(state, %User{} = updated) do
     state = maybe_update_self_user(state, updated)

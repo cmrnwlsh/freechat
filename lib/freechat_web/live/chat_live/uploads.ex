@@ -41,12 +41,14 @@ defmodule FreechatWeb.ChatLive.Uploads do
     active_entries =
       active_upload_entries(upload, upload.entries, socket.assigns.consumed_upload_refs)
 
+    active_errors = active_upload_errors(upload, active_entries)
+
     cond do
-      upload.errors != [] ->
+      active_errors != [] ->
         {:noreply,
          socket
          |> assign(:message_form, to_form(%{"body" => body}, as: "message"))
-         |> put_flash(:error, first_upload_error_message(upload))}
+         |> put_flash(:error, first_upload_error_message(active_errors, upload.max_file_size))}
 
       Enum.any?(active_entries, &(not &1.done?)) ->
         {:noreply,
@@ -259,11 +261,21 @@ defmodule FreechatWeb.ChatLive.Uploads do
     assign(socket, :consumed_upload_refs, updated_refs)
   end
 
-  defp first_upload_error_message(%{errors: [{_ref, reason} | _], max_file_size: max_size}) do
+  defp active_upload_errors(%{errors: errors, ref: upload_ref}, active_entries) do
+    active_refs = MapSet.new(active_entries, & &1.ref)
+
+    Enum.filter(errors, fn {ref, _reason} ->
+      ref == upload_ref or MapSet.member?(active_refs, ref)
+    end)
+  end
+
+  defp active_upload_errors(_upload, _active_entries), do: []
+
+  defp first_upload_error_message([{_ref, reason} | _], max_size) do
     upload_error_message(reason, max_size)
   end
 
-  defp first_upload_error_message(_upload), do: "Invalid image upload."
+  defp first_upload_error_message(_errors, _max_size), do: "Invalid image upload."
 
   defp send_error_message(:unsupported_format),
     do: "Unsupported image format. Only PNG, JPEG, GIF, and WebP images are allowed."
